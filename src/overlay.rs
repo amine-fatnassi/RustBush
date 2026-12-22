@@ -3,7 +3,7 @@
 use crate::{config::{Config, Hotkey}, league, net::{plain, Got, Net, STATIC}, raster::Raster, theme::{self, *}, ui::{common::*, player}, window::bitmap_info};
 use egui::*;
 use serde_json::Value;
-use std::{time::{Duration, Instant}};
+use std::{sync::atomic::{AtomicIsize, Ordering::Relaxed}, sync::mpsc::TryRecvError, time::{Duration, Instant}};
 use windows::{core::w, Win32::{Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM}, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
     UI::{HiDpi::*, Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*}}};
 
@@ -13,10 +13,20 @@ struct Layer {
     raster: Raster,
     size: Vec2,
     shown: bool,
+    solid: bool,
+    at: (i32, i32),
 }
 
+/// Where the overlay was last clicked, as Windows packs it; -1 when nothing is waiting.
+static CLICK: AtomicIsize = AtomicIsize::new(-1);
+
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    DefWindowProcW(h, m, w, l)
+    match m {
+        WM_LBUTTONDOWN => CLICK.store(l.0 & 0xffff_ffff, Relaxed),
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize), // the game keeps the keyboard
+        _ => return DefWindowProcW(h, m, w, l),
+    }
+    LRESULT(0)
 }
 
 impl Layer {
@@ -30,12 +40,13 @@ impl Layer {
         let hwnd = unsafe {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let inst = GetModuleHandleW(None).unwrap_or_default().into();
-            let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: w!("RustBushOverlay"), ..Default::default() };
+            let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: w!("RustBushOverlay"),
+                hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(), ..Default::default() };
             RegisterClassW(&class); // fails harmlessly from the second match on
             CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("RustBushOverlay"),
                 w!("RustBush overlay"), WS_POPUP, 0, 0, 10, 10, None, None, Some(inst), None).unwrap_or_default()
         };
-        Self { hwnd, ctx, raster: Raster::default(), size: vec2(10.0, 10.0), shown: false }
+        Self { hwnd, ctx, raster: Raster::default(), size: vec2(10.0, 10.0), shown: false, solid: false, at: (0, 0) }
     }
 
     /// Lay out once to learn the size, then paint at exactly that size.
@@ -85,10 +96,26 @@ impl Layer {
             ReleaseDC(None, screen);
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
-        self.shown = true;
+        (self.shown, self.at) = (true, (x, y));
+    }
+
+    /// Clicks go to the game, except while the pointer is on a tab.
+    fn set_solid(&mut self, on: bool) {
+        if self.solid != on {
+            let through = if on { 0 } else { WS_EX_TRANSPARENT.0 };
+            unsafe { SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 as isize | through as isize); }
+            self.solid = on;
+        }
+    }
+
+    /// The tab under a point given in the overlay's own pixels.
+    fn tab_at(&self, x: i32, y: i32, scale: f32) -> Option<usize> {
+        let tabs = self.ctx.data(|d| d.get_temp::<Vec<Rect>>(Id::unique("tabs"))).unwrap_or_default();
+        tabs.iter().position(|r| r.contains(pos2(x as f32, y as f32) / scale))
     }
 
     fn hide(&mut self) {
+        self.set_solid(false);
         if self.shown {
             unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
             self.shown = false;
@@ -111,8 +138,13 @@ pub fn run(pid: u32) {
     let look = Look::new(Net::new(layer.ctx.clone()));
     let (key, page_key) = (Hotkey::parse(&cfg.hotkey), Hotkey::parse(&cfg.page_key));
     let (mut live, mut open, mut held, mut drawn, mut shown) = (None::<Value>, false, false, None::<Instant>, None::<usize>);
-    let (mut page, mut turned) = (0, false);
-    let mut polled = Instant::now() - Duration::from_secs(9);
+    let (mut page, mut turned, mut scale) = (0, false, 1.0);
+    let (mut hot, mut lit) = (None::<usize>, None::<usize>);
+    // League can take a while to answer, and a click shouldn't wait for it.
+    let (tx, news) = std::sync::mpsc::channel();
+    std::thread::spawn(move || while league::find_game() == Some(pid) && tx.send(league::live()).is_ok() {
+        std::thread::sleep(Duration::from_secs(1));
+    });
     loop {
         unsafe {
             let mut msg = MSG::default();
@@ -120,12 +152,12 @@ pub fn run(pid: u32) {
                 DispatchMessageW(&msg);
             }
         }
-        if polled.elapsed() >= Duration::from_secs(1) {
-            polled = Instant::now();
-            if league::find_game() != Some(pid) {
-                return;
+        loop {
+            match news.try_recv() {
+                Ok(new) => live = new.or(live),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return, // the match is over
             }
-            live = league::live().or(live);
         }
         let window = league::main_window(pid);
         let focused = window.is_some_and(|w| w.0 == unsafe { GetForegroundWindow() });
@@ -133,6 +165,10 @@ pub fn run(pid: u32) {
             let is = |vk: u32| unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 };
             is(k.vk) && (held || (k.ctrl == is(17) && k.alt == is(18) && k.shift == is(16)))
         });
+        let click = CLICK.swap(-1, Relaxed);
+        if let Some(i) = (click >= 0 && open).then(|| layer.tab_at((click & 0xffff) as i32, (click >> 16) as i32, scale)).flatten() {
+            page = i;
+        }
         let down = pressed(&key, held);
         let turn = pressed(&page_key, turned);
         if turn && !turned && open {
@@ -149,18 +185,25 @@ pub fn run(pid: u32) {
         let view = (focused && open).then_some(if live.is_none() { 0 } else { page });
         if view.is_none() {
             layer.hide();
-            shown = None;
-        } else if view != shown || drawn.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            (shown, hot) = (None, None);
+        } else if view != shown || hot != lit || drawn.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             let r = window.map(|w| w.1).unwrap_or_default();
             let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
-            let scale = (h / 1080.0).clamp(0.8, 2.5);
-            layer.draw(scale, |ui| overlay(ui, &look, &cfg, live.as_ref(), view.unwrap_or(0)));
+            scale = (h / 1080.0).clamp(0.8, 2.5);
+            layer.draw(scale, |ui| overlay(ui, &look, &cfg, live.as_ref(), view.unwrap_or(0), hot));
             let (pw, ph) = (layer.raster.w as f32, layer.raster.h as f32);
-            let (x, y) = ((w - pw) / 2.0, ((h - ph) / 2.0 - h * 0.04).max(0.0));
+            // The same top on every page, so the tabs stay under the pointer.
+            let (x, y) = ((w - pw) / 2.0, (h * 0.08).min(h - ph).max(0.0));
             layer.show(r.left + x as i32, r.top + y as i32);
-            (drawn, shown) = (Some(Instant::now()), view);
+            (drawn, shown, lit) = (Some(Instant::now()), view, hot);
         }
-        std::thread::sleep(Duration::from_millis(40));
+        if layer.shown {
+            let mut p = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut p) };
+            hot = layer.tab_at(p.x - layer.at.0, p.y - layer.at.1, scale);
+            layer.set_solid(hot.is_some());
+        }
+        std::thread::sleep(Duration::from_millis(if layer.shown { 15 } else { 40 }));
     }
 }
 
@@ -258,7 +301,7 @@ fn pace(ui: &mut Ui, look: &Look, cfg: &Config, d: &Value) {
 }
 
 /// The full panel: a header, then the chosen page.
-fn overlay(ui: &mut Ui, look: &Look, cfg: &Config, live: Option<&Value>, page: usize) {
+fn overlay(ui: &mut Ui, look: &Look, cfg: &Config, live: Option<&Value>, page: usize, hot: Option<usize>) {
     let w = match (page, live) { (1, Some(_)) => 640.0, (2, Some(_)) => 760.0, _ => 1110.0 };
     ui.set_width(w);
     ui.spacing_mut().item_spacing.y = 4.0;
@@ -266,21 +309,25 @@ fn overlay(ui: &mut Ui, look: &Look, cfg: &Config, live: Option<&Value>, page: u
     let p = ui.painter().clone();
     mark(ui, Rect::from_min_size(r.min + vec2(2.0, 5.0), Vec2::splat(26.0)));
     p.text(r.left_center() + vec2(37.0, 0.0), Align2::LEFT_CENTER, "RustBush", title(16.0), pal::ink());
+    let mut tabs = vec![];
     if let Some(d) = live {
-        let mut x = r.left() + 140.0;
-        for (i, name) in PAGES.iter().enumerate() {
-            let g = p.layout_no_wrap(name.to_string(), strong(BODY), if i == page { pal::ink() } else { pal::muted() });
-            let c = Rect::from_min_size(pos2(x, r.top() + 5.0), vec2(g.size().x + 22.0, 28.0));
-            if i == page {
-                p.rect_filled(c, ROUND, pal::raised());
+        let names = PAGES.map(|n| p.layout_no_wrap(n.into(), strong(BODY), Color32::PLACEHOLDER));
+        let mut x = (r.center().x - (names.iter().map(|g| g.size().x + 24.0).sum::<f32>() + 10.0) / 2.0).floor();
+        for (i, g) in names.into_iter().enumerate() {
+            let c = Rect::from_min_size(pos2(x, r.top() + 3.0), vec2(g.size().x + 24.0, 32.0));
+            let on = i == page;
+            if on || hot == Some(i) {
+                p.rect_filled(c, ROUND, if on { pal::raised() } else { pal::surface() });
             }
-            p.galley(c.center() - g.size() / 2.0, g, pal::ink());
+            tabs.push(c);
+            p.galley(c.center() - g.size() / 2.0, g, if on || hot == Some(i) { pal::ink() } else { pal::muted() });
             x = c.right() + 5.0;
         }
         p.text(r.right_center(), Align2::RIGHT_CENTER, clock(d["gameData"]["gameTime"].as_f64().unwrap_or(0.0)), title(16.0), pal::ink());
     } else {
         p.text(r.right_center(), Align2::RIGHT_CENTER, "Match loading", body(SMALL), pal::muted());
     }
+    ui.data_mut(|d| d.insert_temp(Id::unique("tabs"), tabs));
     ui.add_space(4.0);
     match (page, live) {
         (1, Some(d)) => {
@@ -293,7 +340,7 @@ fn overlay(ui: &mut Ui, look: &Look, cfg: &Config, live: Option<&Value>, page: u
     }
     if live.is_some() {
         let (r, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
-        ui.painter().text(r.center_bottom(), Align2::CENTER_BOTTOM, format!("{} for the next page, {} to close", cfg.page_key, cfg.hotkey), body(SMALL), pal::muted());
+        ui.painter().text(r.center_bottom(), Align2::CENTER_BOTTOM, format!("Click a tab or press {}. {} closes this.", cfg.page_key, cfg.hotkey), body(SMALL), pal::muted());
     }
 }
 
@@ -414,8 +461,8 @@ pub fn shot(file: &str, view: &str) {
     let live = std::env::var("RUSTBUSH_LIVE").ok().and_then(|f| serde_json::from_str(&std::fs::read_to_string(f).ok()?).ok()).or_else(league::live);
     for _ in 0..16 {
         layer.draw(1.0, |ui| match view {
-            "loading" => overlay(ui, &look, &cfg, None, 0),
-            v => overlay(ui, &look, &cfg, live.as_ref(), ["teams", "build", "matchups"].iter().position(|p| *p == v).unwrap_or(0)),
+            "loading" => overlay(ui, &look, &cfg, None, 0, None),
+            v => overlay(ui, &look, &cfg, live.as_ref(), ["teams", "build", "matchups"].iter().position(|p| *p == v).unwrap_or(0), None),
         });
         std::thread::sleep(Duration::from_millis(500));
     }

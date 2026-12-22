@@ -23,7 +23,7 @@ The exe isn't signed, so Windows may warn you the first time you open it.
 
 - **Champ select**: a narrow window opens next to League with your build, picks and bans, both teams and matchup tips. The **Champ select window** button in the top bar opens it any time.
 - **Pushing**: Push all, or runes, items and spells one by one. It can also push when you lock in. It never asks anything.
-- **In the match**: nothing shows until you press **Ctrl+X**. It opens and closes the overlay: both teams, your build with your pace against the average one tier above you and objective timers, and matchup tips. **Ctrl+T** goes to the next page.
+- **In the match**: nothing shows until you press **Ctrl+X**. It opens and closes the overlay: both teams, your build with your pace against the average one tier above you and objective timers, and matchup tips. Click a tab or press **Ctrl+T** to change page; clicks anywhere else still go to the game.
 - **After it**: the full report opens.
 
 Settings has four themes, and every key can be changed.

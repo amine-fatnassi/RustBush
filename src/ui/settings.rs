@@ -88,7 +88,7 @@ impl App {
                 panel(b, |ui| {
                     ui.label(label("In-game overlay"));
                     ui.label(quiet("Hidden until you press the key. League must be Borderless or Windowed."));
-                    for (page, name, hint) in [(false, "Open and close", "Teams, your build, timers and matchup tips"), (true, "Next page", "While the overlay is open")] {
+                    for (page, name, hint) in [(false, "Open and close", "Teams, your build, timers and matchup tips"), (true, "Next page", "Or click a tab in the overlay")] {
                         row(ui, name, hint, |ui| {
                             let key = if page { &mut c.page_key } else { &mut c.hotkey };
                             let Some((_, t)) = self.settings.editing.as_mut().filter(|e| e.0 == page) else {
