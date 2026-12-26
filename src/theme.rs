@@ -24,8 +24,8 @@ pub mod pal {
         loss: u32,
     }
     pub const THEMES: [Theme; 4] = [
-        Theme { key: "ember", name: "Ember", dark: true, deep: 0x0E0E0F, bg: 0x151516, surface: 0x1B1B1D, raised: 0x262628, line: 0x343437, ink: 0xEEEEF0,
-                muted: 0x9A9AA0, accent: 0xF08A5D, fill: 0xC4501F, win: 0x6FA8F2, loss: 0xE8707F },
+        Theme { key: "ember", name: "Ember", dark: true, deep: 0x05040A, bg: 0x08070E, surface: 0x0F0C17, raised: 0x211B2D, line: 0x2A2337, ink: 0xF5F3F9,
+                muted: 0xA29CB0, accent: 0xFF8128, fill: 0xC84E16, win: 0x35A7FF, loss: 0xF85A62 },
         Theme { key: "tide", name: "Tide", dark: true, deep: 0x0B0F12, bg: 0x11161A, surface: 0x171D22, raised: 0x212930, line: 0x2F3A42, ink: 0xECF1F4,
                 muted: 0x93A0A8, accent: 0x5CC8B8, fill: 0x147A6D, win: 0x74ABF5, loss: 0xEB7480 },
         Theme { key: "orchid", name: "Orchid", dark: true, deep: 0x100E12, bg: 0x171519, surface: 0x1E1B21, raised: 0x2A262E, line: 0x3A343F, ink: 0xF0EDF2,
@@ -64,6 +64,8 @@ pub mod pal {
     pub fn accent() -> Color32 { rgb(now().accent) }
     /// Behind white words: the main button and switches.
     pub fn fill() -> Color32 { rgb(now().fill) }
+    /// The second colour, for charts. Only Ember has one of its own.
+    pub fn cool() -> Color32 { if now().key == "ember" { rgb(0x7A50FA) } else { accent() } }
     /// The faint line between things.
     pub fn hair() -> Color32 { super::mix(bg(), ink(), 0.085) }
     /// Blue side, wins, better than average.
@@ -109,6 +111,14 @@ pub mod ic {
     pub const ROCKET: &str = "\u{e286}";
     pub const EYE: &str = "\u{e0ba}";
     pub const WINDOW: &str = "\u{e426}";
+    pub const MOON: &str = "\u{e11e}";
+    pub const SUN: &str = "\u{e178}";
+    pub const STAR: &str = "\u{e176}";
+    pub const TROPHY: &str = "\u{e373}";
+    pub const GAMEPAD: &str = "\u{e0df}";
+    pub const ARROW: &str = "\u{e049}";
+    pub const FUNNEL: &str = "\u{e0dc}";
+    pub const BARS: &str = "\u{e068}";
 }
 
 pub const GAP: f32 = 8.0;
@@ -243,8 +253,10 @@ fn press(ui: &mut Ui, fills: [Color32; 3], edge: Color32, ink: Color32, icon: &s
     let fill = if resp.is_pointer_button_down_on() { fills[2] } else { mix(fills[0], fills[1], on) };
     ui.painter().rect(r, ROUND, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
     let x = r.center().x - need / 2.0;
-    ui.painter().galley(pos2(x, r.center().y - i.size().y / 2.0), i.clone(), ink);
-    ui.painter().galley(pos2(x + i.size().x + gap, r.center().y - g.size().y / 2.0), g, ink);
+    // An arrow points onward, so it follows the words; any other icon leads them.
+    let (ix, gx) = if icon == ic::ARROW { (x + g.size().x + gap, x) } else { (x, x + i.size().x + gap) };
+    ui.painter().galley(pos2(ix, r.center().y - i.size().y / 2.0), i, ink);
+    ui.painter().galley(pos2(gx, r.center().y - g.size().y / 2.0), g, ink);
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, words));
     focus_ring(resp)
 }
@@ -275,9 +287,34 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> Response {
     focus_ring(resp).on_hover_text(tip)
 }
 
+/// Light spilling from something lit.
+pub fn glow(p: &Painter, r: Rect, radius: f32, color: Color32, blur: u8) {
+    if pal::now().dark {
+        p.add(Shadow { offset: [0, 0], blur, spread: 0, color }.as_shape(r, radius));
+    }
+}
+
+/// A quiet button with a lit edge, for use over artwork.
+pub fn outlined(ui: &mut Ui, icon: &str, words: &str) -> Response {
+    let (dark, lit) = (mix(pal::bg(), pal::accent(), 0.12), mix(pal::bg(), pal::accent(), 0.28));
+    press(ui, [dark, lit, dark], pal::accent(), pal::accent(), icon, words, vec2(0.0, TALL))
+}
+
 pub fn focus_ring(r: Response) -> Response {
     if r.has_focus() {
         r.ctx.layer_painter(r.layer_id).rect_stroke(r.rect.expand(1.0), ROUND + 1.0, Stroke::new(2.0, pal::accent()), StrokeKind::Outside);
+    }
+    r.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// The focus ring for things that scroll: drawn inside their own edge, so it's clipped with them.
+/// Reached with the keyboard, they also scroll into view.
+pub fn focus_in(ui: &Ui, r: Response, round: f32) -> Response {
+    if r.has_focus() {
+        ui.painter().rect_stroke(r.rect, round, Stroke::new(2.0, pal::accent()), StrokeKind::Inside);
+    }
+    if r.gained_focus() {
+        r.scroll_to_me(None);
     }
     r.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -311,6 +348,18 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str
     let bw = ui.ctx().animate_value_with_time(base.id.with("w"), w[now], 0.14);
     ui.painter().rect_filled(Rect::from_min_size(pos2(all.left() + x, all.bottom() - 2.0), vec2(bw, 2.0)), 1.0, pal::accent());
     pick(ui, value, options, now, base.id, |i| at(i).expand2(vec2(APART / 2.0 - 1.0, 0.0)))
+}
+/// The same, sharing the full width.
+pub fn tabs_even<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let (all, base) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+    ui.painter().hline(all.x_range(), all.bottom() - 0.5, Stroke::new(1.0, pal::hair()));
+    let w = all.width() / options.len().max(1) as f32;
+    let now = options.iter().position(|o| o.0 == *value).unwrap_or(0);
+    let x = all.left() + w * ui.ctx().animate_value_with_time(base.id.with("x"), now as f32, 0.14);
+    let under = Rect::from_min_size(pos2(x, all.bottom() - 2.5), vec2(w, 2.5));
+    glow(ui.painter(), under, 1.0, pal::accent().gamma_multiply(0.45), 14);
+    ui.painter().rect_filled(under, 1.0, pal::accent());
+    pick(ui, value, options, now, base.id, |i| Rect::from_min_size(all.min + vec2(w * i as f32, 0.0), vec2(w, 36.0)))
 }
 fn pick<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], now: usize, id: Id, at: impl Fn(usize) -> Rect) -> bool {
     let mut changed = false;
@@ -348,7 +397,9 @@ fn segments<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str
     let now = options.iter().position(|o| o.0 == *value).unwrap_or(0);
     let x = ui.ctx().animate_value_with_time(base.id.with("x"), at(now).left() - all.left(), 0.14);
     let bw = ui.ctx().animate_value_with_time(base.id.with("w"), w[now], 0.14);
-    ui.painter().rect(Rect::from_min_size(pos2(all.left() + x, all.top() + 2.0), vec2(bw, 26.0)), ROUND - 1.0, pal::raised(), Stroke::new(1.0, mix(pal::raised(), pal::ink(), 0.1)), StrokeKind::Inside);
+    let on = Rect::from_min_size(pos2(all.left() + x, all.top() + 2.0), vec2(bw, 26.0));
+    glow(ui.painter(), on, ROUND, pal::accent().gamma_multiply(0.25), 10);
+    ui.painter().rect(on, ROUND - 1.0, mix(pal::surface(), pal::accent(), 0.3), Stroke::new(1.0, mix(pal::surface(), pal::accent(), 0.8)), StrokeKind::Inside);
     pick(ui, value, options, now, base.id, at)
 }
 
@@ -366,7 +417,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool, words: &str) -> Response {
 }
 
 pub fn card<R>(ui: &mut Ui, inner: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    Frame::new().fill(pal::surface()).stroke(Stroke::new(1.0, pal::hair())).corner_radius(ROUND_CARD as u8).inner_margin(inner - 1.0).show(ui, |ui| {
+    Frame::new().fill(pal::surface()).stroke(Stroke::new(1.0, pal::line())).corner_radius(ROUND_CARD as u8).inner_margin(inner - 1.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui)
     }).inner
@@ -377,6 +428,57 @@ pub fn panel<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 pub fn field<'a>(value: &'a mut String, hint: &str) -> TextEdit<'a> {
     TextEdit::singleline(value).hint_text(quiet(hint)).font(body(BODY)).margin(vec2(10.0, 8.0)).background_color(pal::surface())
+}
+
+/// A field with a magnifier in it, at a fixed place.
+pub fn search_box(ui: &mut Ui, rect: Rect, value: &mut String, hint: &str) -> Response {
+    let y = ((rect.height() - 16.0) / 2.0) as i8;
+    let r = ui.put(rect, field(value, hint).margin(Margin { left: 34, right: 10, top: y, bottom: y }));
+    ui.painter().rect_stroke(rect, ROUND, Stroke::new(1.0, if r.has_focus() { pal::accent() } else { pal::line() }), StrokeKind::Inside);
+    ui.painter().text(pos2(rect.left() + 18.0, rect.center().y), Align2::CENTER_CENTER, ic::SEARCH, icons(14.0), pal::muted());
+    r
+}
+
+/// The name of a panel, after its icon.
+pub fn panel_head(ui: &mut Ui, icon: &str, words: &str) -> Rect {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let at = r.left_center() + vec2(8.0, 0.0);
+    glow(ui.painter(), Rect::from_center_size(at, Vec2::splat(8.0)), 4.0, pal::accent().gamma_multiply(0.3), 16);
+    ui.painter().text(at, Align2::CENTER_CENTER, icon, icons(17.0), pal::accent());
+    ui.painter().text(r.left_center() + vec2(26.0, 0.0), Align2::LEFT_CENTER, words, title(15.0), pal::ink());
+    r
+}
+
+/// Words that end in an ellipsis when there's no room, with the whole of them in a tooltip.
+pub fn fit(ui: &Ui, at: Pos2, side: Align2, width: f32, words: &str, font: FontId, ink: Color32) -> Rect {
+    let mut job = text::LayoutJob::simple_singleline(words.into(), font, ink);
+    job.wrap = text::TextWrapping::truncate_at_width(width.max(0.0));
+    let g = ui.painter().layout_job(job);
+    let r = side.anchor_size(at, g.size());
+    let cut = g.elided;
+    ui.painter().galley(r.min, g, ink);
+    if cut {
+        ui.interact(r, ui.scope_id().with(("fit", words, at.x as i32, at.y as i32)), Sense::hover()).on_hover_text(words);
+    }
+    r
+}
+
+/// Cut a rectangle's corners round by painting over them, for pictures with fades on top.
+pub fn round_off(p: &Painter, r: Rect, radius: f32, over: Color32) {
+    let (r, radius) = (r.expand(0.5), radius + 0.5); // the picture's soft edge too
+    for (corner, dir) in [(r.left_top(), vec2(1.0, 1.0)), (r.right_top(), vec2(-1.0, 1.0)), (r.right_bottom(), vec2(-1.0, -1.0)), (r.left_bottom(), vec2(1.0, -1.0))] {
+        let mid = corner + dir * radius;
+        let mut m = Mesh::default();
+        m.colored_vertex(corner, over);
+        for i in 0..=8 {
+            let a = i as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
+            m.colored_vertex(mid - vec2(dir.x * a.cos(), dir.y * a.sin()) * radius, over);
+        }
+        for i in 1..=8 {
+            m.add_triangle(0, i, i + 1);
+        }
+        p.add(m);
+    }
 }
 
 /// The faint line between two parts of a page.

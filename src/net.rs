@@ -11,6 +11,8 @@ use std::{
 };
 
 pub const STATIC: &str = "https://lol-static.convexapps.com";
+/// OP.GG's ARAM statistics: FaceCheck has ARAM builds for only a few champions.
+const ARAM: &str = "https://lol-api-champion.op.gg/api/global/champions/aram";
 const CDN: &str = "https://cdn.convexapps.com/facecheck/images";
 type Job = Box<dyn FnOnce(&Net) + Send>;
 
@@ -43,7 +45,7 @@ pub struct Net {
     slots: Mutex<HashMap<String, (Got, Instant)>>,
     pics: Mutex<HashMap<(String, u32, u32), Pic>>,
     status: OnceLock<Value>,
-    ctx: Context,
+    pub ctx: Context,
 }
 
 /// Static tables and where each lives.
@@ -107,17 +109,28 @@ impl Net {
     }
 
     pub fn fetch(&self, url: &str) -> Result<Value, String> {
-        let (status, text) = request(&self.web, "GET", url, None, None).map_err(|_| "Couldn't reach FaceCheck's server".to_string())?;
+        let who = if url.starts_with(ARAM) { "OP.GG" } else { "FaceCheck" };
+        let (status, text) = request(&self.web, "GET", url, None, None).map_err(|_| format!("Couldn't reach {who}'s server"))?;
         match status {
-            200 => serde_json::from_str(&text).map_err(|_| "FaceCheck's server sent something unreadable".into()),
+            200 => serde_json::from_str(&text).map_err(|_| format!("{who}'s server sent something unreadable")),
             404 => Err("Nothing found".into()),
-            s => Err(format!("FaceCheck's server answered {s}")),
+            s => Err(format!("{who}'s server answered {s}")),
         }
     }
 
     pub fn url(&self, url: String) -> Got {
         let u = url.clone();
         self.get(&url, move |n| n.fetch(&u))
+    }
+
+    /// The same for something that matters right now: after a failure it's asked for again every ten seconds.
+    pub fn insist(&self, url: String) -> Got {
+        self.slots.lock().unwrap().retain(|k, (got, at)| *k != url || !matches!(got, Got::Failed(_)) || at.elapsed() < Duration::from_secs(10));
+        self.url(url)
+    }
+
+    pub fn aram(&self, champ: u32) -> Got {
+        self.insist(format!("{ARAM}/{champ}/none"))
     }
 
     /// Pick and ban suggestions are asked for with POST, but store nothing.
@@ -241,6 +254,11 @@ impl Net {
     /// The champion's artwork, for banners.
     pub fn art_url(&self, key: &str) -> String {
         format!("https://ddragon.leagueoflegends.com/cdn/img/champion/centered/{key}_0.jpg")
+    }
+
+    /// The tall artwork from League's loading screen.
+    pub fn loading_url(&self, key: &str) -> String {
+        format!("https://ddragon.leagueoflegends.com/cdn/img/champion/loading/{key}_0.jpg")
     }
 
     /// A picture cropped to fill `w` by `h` pixels.

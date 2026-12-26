@@ -43,7 +43,7 @@ impl App {
         let split = all.left() + 252.0;
         ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_max(all.min, pos2(split, all.max.y - PAD))), |ui| {
             let mut search = std::mem::take(&mut self.champions.search);
-            if let Some(id) = self.champion_grid(ui, &mut search, 42.0, None) {
+            if let Some(id) = self.champion_grid(ui, &mut search, 42.0) {
                 self.champ = id;
             }
             self.champions.search = search;
@@ -103,6 +103,7 @@ impl App {
     fn champion_builds(&mut self, ui: &mut Ui, id: u32) {
         let mut all: Vec<_> = self.cfg.builds.get(&id).cloned().unwrap_or_default();
         all.extend(self.look.builds(id));
+        all.extend(self.look.aram(id));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for (i, name) in self.look.style_names(&all).iter().enumerate() {

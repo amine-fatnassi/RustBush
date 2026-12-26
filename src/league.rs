@@ -33,13 +33,23 @@ fn local() -> &'static ureq::Agent {
 }
 
 pub fn request(agent: &ureq::Agent, method: &str, url: &str, auth: Option<&str>, body: Option<&Value>) -> Result<(u16, String), String> {
+    request_within(agent, agent.config().timeouts().global, method, url, auth, body)
+}
+
+fn request_within(agent: &ureq::Agent, wait: Option<Duration>, method: &str, url: &str, auth: Option<&str>, body: Option<&Value>) -> Result<(u16, String), String> {
     let mut b = ureq::http::Request::builder().method(method).uri(url);
     if let Some(a) = auth {
         b = b.header("Authorization", a);
     }
     let r = match body {
-        Some(v) => agent.run(b.header("Content-Type", "application/json").body(v.to_string()).map_err(|e| e.to_string())?),
-        None => agent.run(b.body(()).map_err(|e| e.to_string())?),
+        Some(v) => {
+            let r = b.header("Content-Type", "application/json").body(v.to_string()).map_err(|e| e.to_string())?;
+            agent.run(agent.configure_request(r).timeout_global(wait).build())
+        }
+        None => {
+            let r = b.body(()).map_err(|e| e.to_string())?;
+            agent.run(agent.configure_request(r).timeout_global(wait).build())
+        }
     };
     let mut r = r.map_err(|e| e.to_string())?;
     let text = r.body_mut().with_config().limit(32 << 20).read_to_string().map_err(|e| e.to_string())?;
@@ -60,8 +70,12 @@ fn basic(password: &str) -> String {
 
 impl Client {
     pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        self.call_within(5000, method, path, body)
+    }
+    fn call_within(&self, ms: u64, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
         let url = format!("https://127.0.0.1:{}{path}", self.port);
-        let (status, text) = request(local(), method, &url, Some(&basic(&self.password)), body)?;
+        let (status, text) = request_within(local(), Some(Duration::from_millis(ms)), method, &url, Some(&basic(&self.password)), body)
+            .map_err(|e| if e.contains("timeout") { NO_ANSWER.to_string() } else { e })?;
         let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if (200..300).contains(&status) {
             return Ok(v);
@@ -71,10 +85,19 @@ impl Client {
     pub fn get(&self, path: &str) -> Option<Value> {
         self.call("GET", path, None).ok()
     }
+    /// League saves rune pages through its settings service, which sometimes freezes soon after the client starts.
+    /// From then on a rune page sent to it never gets an answer, and takes League's own rune editor down with it.
+    pub fn frozen(&self) -> bool {
+        self.call_within(2500, "GET", "/lol-settings/v2/account/PerksPreferences/page-settings", None).is_err_and(|e| e == NO_ANSWER)
+    }
     pub fn phase(&self) -> Option<String> {
         self.get("/lol-gameflow/v1/gameflow-phase")?.as_str().map(String::from)
     }
 }
+
+const NO_ANSWER: &str = "League didn't answer in time";
+/// What to say while `Client::frozen`.
+pub const FROZEN: &str = "League has frozen and can't save rune pages. Restart the League client to fix it";
 
 /// League's install folder, from the Riot Client's own list of installs.
 pub fn league_dir() -> Option<PathBuf> {
@@ -134,26 +157,19 @@ pub fn find_game() -> Option<u32> {
     }
 }
 
-/// The largest visible window of a process, with its screen rectangle.
-pub fn main_window(pid: u32) -> Option<(HWND, RECT)> {
-    unsafe extern "system" fn each(h: HWND, p: LPARAM) -> windows::core::BOOL {
-        let out = &mut *(p.0 as *mut (u32, Option<(HWND, RECT)>));
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        let mut r = RECT::default();
-        if pid == out.0 && IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() {
-            let size = |r: &RECT| (r.right - r.left) * (r.bottom - r.top);
-            if size(&r) > out.1.as_ref().map_or(0, |o| size(&o.1)) {
-                out.1 = Some((h, r));
-            }
-        }
-        true.into()
-    }
-    let mut out = (pid, None);
+/// The window in front with its screen rectangle, if it belongs to this process.
+pub fn in_front(pid: u32) -> Option<RECT> {
     unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize));
+        let h = GetForegroundWindow();
+        let (mut of, mut r) = (0, RECT::default());
+        GetWindowThreadProcessId(h, Some(&mut of));
+        (of == pid && GetWindowRect(h, &mut r).is_ok()).then_some(r)
     }
-    out.1
+}
+
+/// ARAM and its variants, Mayhem (Riot calls it KIWI) among them, by Riot's map number and mode.
+pub fn is_aram(map: &Value, mode: &Value) -> bool {
+    *map == 12 || mode.as_str().is_some_and(|m| m == "ARAM" || m.starts_with("KIWI"))
 }
 
 pub fn role(s: &str) -> &'static str {
@@ -190,6 +206,15 @@ pub struct Build {
     pub custom: bool,
 }
 
+/// Items League lets you own only one of: armour penetration, magic penetration, Spellblade, Hydra, Lifeline, Manaflow.
+const ONE_OF: [&[u32]; 6] = [&[3033, 3036, 6694, 3071, 3302], &[3135, 3137, 3302], &[3078, 3100, 6662, 2510], &[3074, 3748, 6698, 6631],
+    &[3156, 3053, 6673], &[3003, 3004, 3119]];
+
+/// Tear items turn into another item once full: the one you buy.
+pub fn bought(id: u32) -> u32 {
+    match id { 3040 => 3003, 3042 => 3004, 3121 => 3119, _ => id }
+}
+
 fn num(v: &Value) -> Option<u32> {
     v.as_u64().map(|n| n as u32).or_else(|| v.as_str()?.parse().ok())
 }
@@ -224,6 +249,52 @@ impl Build {
             games: num(&v["totalMatches"]).unwrap_or(0),
             custom: v["custom"] == true,
         }
+    }
+
+    /// The most played ARAM build in OP.GG's statistics.
+    pub fn parse_aram(v: &Value) -> Option<Self> {
+        let d = &v["data"];
+        let page = &d["runes"][0];
+        let of = |style: &Value, runes: &Value| num(style).into_iter().chain(nums(runes)).collect::<Vec<_>>();
+        // Boots and the most built three, then what else is built with at least two of those.
+        // A Tear is on the way to one of them, not a purchase to keep.
+        let cores: Vec<Vec<u32>> = d["core_items"].as_array()?.iter().map(|c| nums(&c["ids"]).into_iter().filter(|i| *i != 3070).map(bought).collect()).collect();
+        let core = cores.first()?;
+        let mut items: Vec<u32> = nums(&d["boots"][0]["ids"]).into_iter().chain(core.iter().copied()).collect();
+        let alike = cores.iter().filter(|c| c.iter().filter(|i| core.contains(i)).count() >= 2).flatten();
+        let popular: Vec<u32> = d["last_items"].as_array().into_iter().flatten().flat_map(|i| nums(&i["ids"])).map(bought).collect();
+        // The popular ones last, and only those that show up in someone's three: the list has components in it too.
+        for i in alike.chain(popular.iter().filter(|i| cores.iter().any(|c| c.contains(i)))) {
+            if items.len() < 6 && !items.contains(i) && !items.iter().any(|o| ONE_OF.iter().any(|g| g.contains(i) && g.contains(o))) {
+                items.push(*i);
+            }
+        }
+        let mut start: Vec<(u32, u32)> = vec![];
+        for i in nums(&d["starter_items"][0]["ids"]) {
+            match start.iter_mut().find(|s| s.0 == i) {
+                Some(s) => s.1 += 1,
+                None => start.push((i, 1)),
+            }
+        }
+        let max = &d["skill_masteries"][0];
+        let mut skills: String = max["builds"][0]["order"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).collect();
+        // They stop at level 15; the points left over are the only ones that still fit.
+        // Udyr's R is a skill like the others: he goes on in the order he maxes them.
+        let order: Vec<&str> = max["ids"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).collect();
+        let left: Vec<(&str, usize)> = if order.contains(&"R") { order.iter().map(|s| (*s, 6)).collect() } else { vec![("R", 3), ("Q", 5), ("W", 5), ("E", 5)] };
+        while (15..18).contains(&skills.len()) {
+            let Some(next) = left.iter().find(|(s, n)| skills.matches(*s).count() < *n) else { break };
+            skills.push_str(next.0);
+        }
+        let played = page["play"].as_f64().unwrap_or(0.0);
+        let b = Self {
+            title: "Most played".into(), desc: "The most played runes and items".into(), map: 12, spells: nums(&d["summoner_spells"][0]["ids"]), start, items,
+            primary: of(&page["primary_page_id"], &page["primary_rune_ids"]), secondary: of(&page["secondary_page_id"], &page["secondary_rune_ids"]),
+            shards: nums(&page["stat_mod_ids"]), skills, order: order.join(","),
+            wr: (100.0 * page["win"].as_f64().unwrap_or(0.0) / played.max(1.0)) as f32, pr: (100.0 * page["pick_rate"].as_f64().unwrap_or(0.0)) as f32,
+            games: played as u32, ..Default::default()
+        };
+        b.complete_runes().then_some(b)
     }
 
     pub fn to_json(&self) -> Value {
@@ -295,21 +366,26 @@ pub fn push_runes(c: &Client, b: &Build, champion: &str, drafting: bool) -> Resu
     if !b.complete_runes() {
         return Err("This playstyle's rune page is incomplete".into());
     }
+    if c.frozen() {
+        return Err(FROZEN.into());
+    }
     let page = b.rune_page(champion);
+    // League passes the page on to Riot's server before it answers, and gives that five seconds.
+    let send = |method: &str, path: &str| c.call_within(10_000, method, path, Some(&page));
     let pages = c.call("GET", "/lol-perks/v1/pages", None)?;
     let pages = pages.as_array().map(Vec::as_slice).unwrap_or_default();
     let owned = c.call("GET", "/lol-perks/v1/inventory", None)?["ownedPageCount"].as_u64().unwrap_or(0) as usize;
     let mut name = None;
     match target(pages, owned).ok_or("League has no rune page to use")? {
-        Target::New => drop(c.call("POST", "/lol-perks/v1/pages", Some(&page))?),
+        Target::New => drop(send("POST", "/lol-perks/v1/pages")?),
         Target::Own(id) => {
-            c.call("PUT", &format!("/lol-perks/v1/pages/{id}"), Some(&page))?;
+            send("PUT", &format!("/lol-perks/v1/pages/{id}"))?;
         }
         Target::Borrow(id) => {
             let theirs = pages.iter().find(|p| p["id"] == id).unwrap();
             // The copy first: if it can't be kept, the page isn't touched.
             note_borrowed(theirs, drafting)?;
-            c.call("PUT", &format!("/lol-perks/v1/pages/{id}"), Some(&page))?;
+            send("PUT", &format!("/lol-perks/v1/pages/{id}"))?;
             name = Some(theirs["name"].as_str().unwrap_or("your page").to_string());
         }
     }
@@ -330,6 +406,9 @@ pub fn give_back(c: &Client, phase: &str) {
         "" => return, // the client is closing or busy
         _ if v["played"] != true => return, // pushed outside a draft, for the next match
         _ => {}
+    }
+    if c.frozen() {
+        return; // tried again on the next round
     }
     let Ok(pages) = c.call("GET", "/lol-perks/v1/pages", None) else { return };
     let still = pages.as_array().into_iter().flatten().find(|p| p["id"] == page["id"]).is_some_and(|p| ours(p["name"].as_str().unwrap_or("")));
@@ -360,9 +439,9 @@ pub fn draft_over() {
 pub fn remember(champ: u32, b: &Build) {
     let _ = fs::write(data_dir().join("last-build.json"), json!({"champ": champ, "build": b.to_json()}).to_string());
 }
-pub fn remembered(champ: u32) -> Option<Build> {
+pub fn remembered(champ: u32, aram: bool) -> Option<Build> {
     let v: Value = serde_json::from_str(&fs::read_to_string(data_dir().join("last-build.json")).ok()?).ok()?;
-    (v["champ"] == champ).then(|| Build::parse(&v["build"]))
+    (v["champ"] == champ).then(|| Build::parse(&v["build"])).filter(|b| (b.map == 12) == aram) // not one from an earlier match on the other map
 }
 
 pub fn push_items(c: &Client, b: &Build, champion_id: u32, key: &str, champion: &str) -> Result<(), String> {
@@ -413,6 +492,35 @@ pub mod tests {
         assert_eq!(target(&[a.clone(), b], 2), Some(Target::Borrow(2)));
         assert_eq!(target(&[preset, a.clone(), p(4, "Third", false, true)], 2), Some(Target::Borrow(1)));
         assert_eq!(target(&[], 0), None);
+    }
+
+    #[test]
+    fn aram_builds_are_whole_and_can_be_pushed() {
+        // Jinx, cut down: 1038 is a component, and 3036 and 3033 can't be owned together.
+        let v = json!({"data": {"summoner_spells": [{"ids": [4, 6]}], "boots": [{"ids": [3006]}],
+            "core_items": [{"ids": [3032, 3085, 3031]}, {"ids": [3032, 3085, 3036]}, {"ids": [3032, 3085, 3033]}, {"ids": [6676, 3072, 3094]}],
+            "last_items": [{"ids": [3085]}, {"ids": [1038]}, {"ids": [6676]}], "starter_items": [{"ids": [1038, 2003, 2003]}],
+            "runes": [{"primary_page_id": 8000, "primary_rune_ids": [8008, 8009, 9103, 8014], "secondary_page_id": 8100, "secondary_rune_ids": [8135, 8139],
+                       "stat_mod_ids": [5005, 5008, 5001], "play": 200, "win": 101, "pick_rate": 0.6}],
+            "skill_masteries": [{"ids": ["Q", "W", "E"], "builds": [{"order": ["Q", "W", "E", "Q", "Q", "R", "Q", "W", "Q", "W", "R", "W", "W", "E", "E"]}]}]}});
+        let b = Build::parse_aram(&v).unwrap();
+        assert_eq!((b.map, &b.items[..], &b.start[..]), (12, &[3006, 3032, 3085, 3031, 3036, 6676][..], &[(1038, 1), (2003, 2)][..]));
+        assert_eq!((b.skills.as_str(), b.order.as_str(), b.wr, b.games), ("QWEQQRQWQWRWWEEREE", "Q,W,E", 50.5, 200));
+        assert_eq!(b.rune_page("Jinx")["selectedPerkIds"].as_array().unwrap().len(), 9);
+        assert_eq!(Build::parse(&b.to_json()).map, 12, "the overlay reads it back from disk");
+        assert!(Build::parse_aram(&json!({"data": {"core_items": []}})).is_none());
+        // Ryze and Udyr.
+        let mut tear = v.clone();
+        tear["data"]["core_items"] = json!([{"ids": [3070, 6657, 3040, 2522]}]);
+        tear["data"]["skill_masteries"] = json!([{"ids": ["R", "W", "E", "Q"], "builds": [{"order": ["W", "E", "R", "R", "R", "W", "R", "W", "R", "W", "R", "W", "W", "E", "E"]}]}]);
+        let b = Build::parse_aram(&tear).unwrap();
+        assert_eq!((&b.items[..], &b.skills[15..]), (&[3006, 6657, 3003, 2522][..], "EEE"));
+    }
+
+    #[test]
+    fn aram_is_told_from_the_rift() {
+        assert!(is_aram(&json!(12), &json!("KIWI")) && is_aram(&json!(12), &json!("ARAM")) && is_aram(&Value::Null, &json!("KIWI_JADE")));
+        assert!(!is_aram(&json!(11), &json!("CLASSIC")) && !is_aram(&json!(30), &json!("CHERRY")));
     }
 
     #[test]

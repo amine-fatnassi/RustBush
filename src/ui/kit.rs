@@ -1,5 +1,5 @@
 //! The design kit, drawn with the real controls: `RustBush --ui --screen kit`.
-use super::{common::columns, App};
+use super::{common::{columns, emblem, TIERS}, App};
 use crate::theme::*;
 use egui::*;
 
@@ -33,6 +33,10 @@ impl App {
             a.label(quiet("Supporting facts at 12"));
             a.horizontal_wrapped(|ui| for i in [ic::HOME, ic::DRAFT, ic::BOOK, ic::CHART, ic::TUNE, ic::MATCHES, ic::NEWS, ic::GEAR, ic::SIDE, ic::ZAP, ic::LOCK, ic::BAN] {
                 ui.label(RichText::new(i).font(icons(22.0)));
+            });
+            a.horizontal(|ui| for (tier, _) in TIERS {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                emblem(ui, tier, r);
             });
             b.horizontal(|ui| {
                 primary_icon(ui, ic::ZAP, "Push all", vec2(0.0, TALL));

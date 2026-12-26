@@ -3,8 +3,8 @@
 use crate::{config::{Config, Hotkey}, league, net::{plain, Got, Net, STATIC}, raster::Raster, theme::{self, *}, ui::{common::*, player}, window::bitmap_info};
 use egui::*;
 use serde_json::Value;
-use std::{sync::atomic::{AtomicIsize, Ordering::Relaxed}, sync::mpsc::TryRecvError, time::{Duration, Instant}};
-use windows::{core::w, Win32::{Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM}, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
+use std::{sync::{atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed}, mpsc::TryRecvError, Arc}, time::{Duration, Instant}};
+use windows::{core::w, Win32::{Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM}, Graphics::Gdi::*, System::{LibraryLoader::GetModuleHandleW, Threading::*},
     UI::{HiDpi::*, Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*}}};
 
 struct Layer {
@@ -60,7 +60,7 @@ impl Layer {
                 used = ui.scope_builder(UiBuilder::new().max_rect(ui.ctx().content_rect()), |ui| {
                     let c = pal::bg();
                     Frame::new().fill(Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 240)).corner_radius(10).inner_margin(14)
-                        .stroke(Stroke::new(1.0, pal::line()))
+                        .stroke(Stroke::new(1.0, mix(pal::line(), pal::accent(), 0.25)))
                         .show(ui, |ui| add(ui)).response.rect.size()
                 }).inner;
             });
@@ -131,8 +131,23 @@ impl Drop for Layer {
 
 const PAGES: [&str; 3] = ["Teams", "Your build", "Matchups"];
 
+/// Lets the game go first while it runs: everything here can wait a moment for a free core.
+struct Aside;
+impl Aside {
+    fn step() -> Self {
+        unsafe { let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS); }
+        Self
+    }
+}
+impl Drop for Aside {
+    fn drop(&mut self) {
+        unsafe { let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS); }
+    }
+}
+
 /// Lives as long as the game process does. Nothing shows until the shortcut is pressed.
 pub fn run(pid: u32) {
+    let _aside = Aside::step();
     let cfg = Config::load();
     let mut layer = Layer::new(&cfg);
     let look = Look::new(Net::new(layer.ctx.clone()));
@@ -141,10 +156,24 @@ pub fn run(pid: u32) {
     let (mut page, mut turned, mut scale) = (0, false, 1.0);
     let (mut hot, mut lit) = (None::<usize>, None::<usize>);
     // League can take a while to answer, and a click shouldn't wait for it.
+    // The game itself puts the answer together, so once the match runs it's only asked while the overlay is up.
     let (tx, news) = std::sync::mpsc::channel();
-    std::thread::spawn(move || while league::find_game() == Some(pid) && tx.send(league::live()).is_ok() {
-        std::thread::sleep(Duration::from_secs(1));
-    });
+    let watched = Arc::new(AtomicBool::new(false));
+    let asker = std::thread::spawn({ let watched = watched.clone(); move || {
+        let mut started = false;
+        while league::find_game() == Some(pid) {
+            let on = watched.load(Relaxed);
+            if on || !started {
+                let new = league::live();
+                started |= new.is_some();
+                if tx.send(new).is_err() {
+                    return;
+                }
+            }
+            std::thread::park_timeout(Duration::from_secs(if on { 1 } else { 3 })); // opening the overlay ends the wait
+        }
+    } });
+    let mut stale = true; // what's on screen is from the last time it was open
     loop {
         unsafe {
             let mut msg = MSG::default();
@@ -154,13 +183,19 @@ pub fn run(pid: u32) {
         }
         loop {
             match news.try_recv() {
-                Ok(new) => live = new.or(live),
+                Ok(Some(new)) => {
+                    live = Some(new);
+                    if std::mem::take(&mut stale) {
+                        drawn = None;
+                    }
+                }
+                Ok(None) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return, // the match is over
             }
         }
-        let window = league::main_window(pid);
-        let focused = window.is_some_and(|w| w.0 == unsafe { GetForegroundWindow() });
+        let window = league::in_front(pid);
+        let focused = window.is_some();
         let pressed = |k: &Option<Hotkey>, held: bool| focused && k.as_ref().is_some_and(|k| {
             let is = |vk: u32| unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 };
             is(k.vk) && (held || (k.ctrl == is(17) && k.alt == is(18) && k.shift == is(16)))
@@ -183,11 +218,15 @@ pub fn run(pid: u32) {
         held = down;
 
         let view = (focused && open).then_some(if live.is_none() { 0 } else { page });
+        if watched.swap(view.is_some(), Relaxed) != view.is_some() && view.is_some() {
+            stale = true;
+            asker.thread().unpark();
+        }
         if view.is_none() {
             layer.hide();
             (shown, hot) = (None, None);
         } else if view != shown || hot != lit || drawn.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-            let r = window.map(|w| w.1).unwrap_or_default();
+            let r = window.unwrap_or_default();
             let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
             scale = (h / 1080.0).clamp(0.8, 2.5);
             layer.draw(scale, |ui| overlay(ui, &look, &cfg, live.as_ref(), view.unwrap_or(0), hot));
@@ -242,6 +281,10 @@ fn next_tier(rank: &Value) -> &'static str {
     }
 }
 
+fn aram(d: &Value) -> bool {
+    league::is_aram(&d["gameData"]["mapNumber"], &d["gameData"]["gameMode"])
+}
+
 fn champ_of(look: &Look, p: &Value) -> u32 {
     look.champ_by_key(p["rawChampionName"].as_str().unwrap_or("").rsplit('_').next().unwrap_or(""))
 }
@@ -255,7 +298,7 @@ fn pace(ui: &mut Ui, look: &Look, cfg: &Config, d: &Value) {
         let n = |k: &str| f(&me["scores"][k]);
         let team: f32 = d["allPlayers"].as_array().into_iter().flatten().filter(|p| p["team"] == me["team"]).map(|p| f(&p["scores"]["kills"])).sum();
         let tier = next_tier(&cfg.rank);
-        let table = look.net.url(format!("{STATIC}/api/v1/tierAvg/420/{}", champ_of(look, me)));
+        let table = look.net.url(format!("{STATIC}/api/v1/tierAvg/{}/{}", if aram(d) { 450 } else { 420 }, champ_of(look, me)));
         let (avg, tier) = match table.ok() {
             Some(t) if t[tier].is_object() => (t[tier]["averages"]["all"].clone(), tier),
             Some(t) => (t["ALL"]["averages"]["all"].clone(), "ALL"),
@@ -270,32 +313,44 @@ fn pace(ui: &mut Ui, look: &Look, cfg: &Config, d: &Value) {
         ];
         let who = match tier { "" => String::new(), "ALL" => "You against the average player".into(), t => format!("You against {}{} players", &t[..1], t[1..].to_lowercase()) };
         ui.label(quiet(who));
-        let (r, _) = ui.allocate_exact_size(vec2(wide, 62.0), Sense::hover());
-        let w = (wide - 12.0) / 3.0;
-        for (i, (name, mine, other, unit)) in cells.into_iter().enumerate() {
-            let c = Rect::from_min_size(r.min + vec2(i as f32 * (w + 6.0), 0.0), vec2(w, 62.0));
+        const TALL: f32 = 78.0;
+        let (r, _) = ui.allocate_exact_size(vec2(wide, TALL), Sense::hover());
+        let w = (wide - 16.0) / 3.0;
+        for (i, ((name, mine, other, unit), icon)) in cells.into_iter().zip([ic::STAR, ic::CLOCK, ic::USERS]).enumerate() {
+            let c = Rect::from_min_size(r.min + vec2(i as f32 * (w + 8.0), 0.0), vec2(w, TALL));
             let p = ui.painter();
-            p.rect(c, ROUND, pal::surface(), Stroke::new(1.0, pal::hair()), StrokeKind::Inside);
+            p.rect(c, ROUND_CARD, pal::surface(), Stroke::new(1.0, pal::line()), StrokeKind::Inside);
+            let c = c.shrink2(vec2(14.0, 11.0));
             let show = |v: f32| if unit == "%" { format!("{v:.0}%") } else { format!("{v:.1}") };
             let color = if other == 0.0 { pal::ink() } else if mine >= other { pal::win() } else { pal::loss() };
-            p.text(c.min + vec2(9.0, 7.0), Align2::LEFT_TOP, name, body(SMALL), pal::muted());
-            let g = p.text(pos2(c.left() + 9.0, c.bottom() - 7.0), Align2::LEFT_BOTTOM, show(mine), title(21.0), color);
+            let at = c.min + vec2(7.0, 8.0);
+            glow(p, Rect::from_center_size(at, Vec2::splat(8.0)), 4.0, pal::accent().gamma_multiply(0.3), 16);
+            p.text(at, Align2::CENTER_CENTER, icon, icons(15.0), pal::accent());
+            p.text(c.min + vec2(23.0, 8.0), Align2::LEFT_CENTER, name, strong(BODY), pal::ink());
+            p.text(c.left_bottom() + vec2(0.0, 3.0), Align2::LEFT_BOTTOM, show(mine), title(26.0), color);
             if other > 0.0 {
-                p.text(pos2(g.right() + 5.0, c.bottom() - 9.0), Align2::LEFT_BOTTOM, show(other), body(SMALL), pal::muted());
+                p.text(c.right_bottom(), Align2::RIGHT_BOTTOM, format!("Average {}", show(other)), body(SMALL), pal::muted());
             }
         }
     }
     let list = objectives(d);
     if !list.is_empty() {
-        let (r, _) = ui.allocate_exact_size(vec2(wide, 34.0), Sense::hover());
-        let w = (wide - 6.0 * (list.len() - 1) as f32) / list.len() as f32;
+        ui.add_space(2.0);
+        let (r, _) = ui.allocate_exact_size(vec2(wide, 38.0), Sense::hover());
+        let w = (wide - 8.0 * (list.len() - 1) as f32) / list.len() as f32;
         for (i, (name, left)) in list.into_iter().enumerate() {
-            let c = Rect::from_min_size(r.min + vec2(i as f32 * (w + 6.0), 0.0), vec2(w, 34.0));
-            let soon = left <= 60.0;
-            ui.painter().rect_filled(c, ROUND, if soon { mix(pal::surface(), pal::accent(), 0.2) } else { pal::surface() });
-            ui.painter().text(c.left_center() + vec2(9.0, 0.0), Align2::LEFT_CENTER, name, body(SMALL), pal::muted());
-            let says = if left <= 0.0 { "Up".into() } else { clock(left.ceil()) };
-            ui.painter().text(c.right_center() - vec2(9.0, 0.0), Align2::RIGHT_CENTER, says, strong(SMALL), if soon { pal::accent() } else { pal::ink() });
+            let c = Rect::from_min_size(r.min + vec2(i as f32 * (w + 8.0), 0.0), vec2(w, 38.0));
+            // Lit while it's up, warm in the last minute before, quiet otherwise.
+            let (up, soon) = (left <= 0.0, left <= 60.0);
+            let p = ui.painter();
+            if up {
+                glow(p, c, ROUND, pal::accent().gamma_multiply(0.22), 10);
+            }
+            let (fill, edge) = if up { (mix(pal::surface(), pal::accent(), 0.14), mix(pal::surface(), pal::accent(), 0.7)) } else { (pal::surface(), pal::line()) };
+            p.rect(c, ROUND, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
+            p.text(c.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, name, strong(BODY), if up { pal::ink() } else { pal::muted() });
+            let says = if up { "Up".into() } else { clock(left.ceil()) };
+            p.text(c.right_center() - vec2(14.0, 0.0), Align2::RIGHT_CENTER, says, title(15.0), if soon { pal::accent() } else { pal::ink() });
         }
     }
 }
@@ -316,8 +371,12 @@ fn overlay(ui: &mut Ui, look: &Look, cfg: &Config, live: Option<&Value>, page: u
         for (i, g) in names.into_iter().enumerate() {
             let c = Rect::from_min_size(pos2(x, r.top() + 3.0), vec2(g.size().x + 24.0, 32.0));
             let on = i == page;
-            if on || hot == Some(i) {
-                p.rect_filled(c, ROUND, if on { pal::raised() } else { pal::surface() });
+            if on {
+                let under = Rect::from_min_max(pos2(c.left() + 6.0, c.bottom() - 2.5), pos2(c.right() - 6.0, c.bottom()));
+                glow(&p, under, 1.0, pal::accent().gamma_multiply(0.5), 14);
+                p.rect_filled(under, 1.0, pal::accent());
+            } else if hot == Some(i) {
+                p.rect_filled(c, ROUND, pal::raised());
             }
             tabs.push(c);
             p.galley(c.center() - g.size() / 2.0, g, if on || hot == Some(i) { pal::ink() } else { pal::muted() });
@@ -349,18 +408,35 @@ fn my_build(ui: &mut Ui, look: &Look, d: &Value) {
     let Some(me) = player::local(d) else { return };
     let champ = champ_of(look, me);
     let role = league::role(me["position"].as_str().unwrap_or(""));
-    let Some(b) = league::remembered(champ).or_else(|| {
-        let all = look.builds(champ);
+    let aram = aram(d);
+    let Some(b) = league::remembered(champ, aram).or_else(|| {
+        let mut all = look.builds(champ);
+        all.retain(|b| (b.map == 12) == aram);
+        if aram {
+            all.extend(look.aram(champ));
+        }
         all.iter().find(|b| b.roles.iter().any(|r| r == role)).or(all.first()).cloned()
     }) else {
         ui.label(quiet("No build for this champion yet."));
         return;
     };
-    let own: Vec<u32> = me["items"].as_array().into_iter().flatten().map(|i| u(&i["itemID"])).collect();
+    let own: Vec<u32> = me["items"].as_array().into_iter().flatten().map(|i| league::bought(u(&i["itemID"]))).collect();
     let level = me["level"].as_u64().unwrap_or(1) as usize;
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
+    look.banner(ui, champ, r, 620.0);
+    fit(ui, r.left_center() + vec2(16.0, 2.0), Align2::LEFT_BOTTOM, r.width() * 0.6, &look.champ_name(champ), title(24.0), pal::ink());
+    fit(ui, r.left_center() + vec2(16.0, 6.0), Align2::LEFT_TOP, r.width() * 0.6, &b.title, strong(BODY), pal::accent());
+    ui.add_space(4.0);
     card(ui, 14.0, |ui| {
-        ui.label(label(format!("{}: {}", look.champ_name(champ), b.title)));
+        let top = ui.cursor().top();
         look.runes(ui, &b);
+        // The summoner spells take the empty end of the row.
+        let right = ui.max_rect().right();
+        ui.painter().text(pos2(right, top), Align2::RIGHT_TOP, "Spells", body(SMALL), pal::muted());
+        for (i, s) in b.spells.iter().rev().enumerate() {
+            let at = Rect::from_min_size(pos2(right - 38.0 - i as f32 * 44.0, top + 25.0), Vec2::splat(38.0));
+            look.spell_pic(&mut ui.new_child(UiBuilder::new().max_rect(at).id_salt(("spell", i))), *s, 38.0);
+        }
     });
     ui.add_space(4.0);
     card(ui, 14.0, |ui| {
@@ -403,16 +479,25 @@ fn matchups(ui: &mut Ui, look: &Look, d: &Value) {
             let all = look.net.part("champTips", &[], key);
             tips = all.ok().and_then(|v| v["Countering"].as_array()).into_iter().flatten().filter_map(|t| t["tip"].as_str()).map(plain).collect();
         }
-        card(ui, 12.0, |ui| ui.horizontal_top(|ui| {
-            look.champ_pic(ui, foe, 44.0);
+        // Their artwork behind the words. Every frame is laid out twice, so the height is known by the time it's painted.
+        let id = Id::unique(("foe", i));
+        if let Some(h) = ui.data(|d| d.get_temp::<f32>(id)) {
+            let r = Rect::from_min_size(ui.next_widget_position(), vec2(ui.available_width(), h));
+            look.banner(ui, foe, r, 330.0);
+        }
+        let done = Frame::new().inner_margin(12).show(ui, |ui| { ui.set_width(ui.available_width()); ui.horizontal_top(|ui| {
+            ui.set_max_width(ui.available_width() - 230.0); // the face stays clear
+            look.champ_pic(ui, foe, 48.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().interact_size.y = 18.0;
-                ui.label(label(format!("{}{}", look.champ_name(foe), if i == 0 { ", your lane" } else { "" })));
+                ui.label(label(format!("{}{}", look.champ_name(foe), if i == 0 && !aram(d) { ", your lane" } else { "" })));
                 for t in tips.iter().take(if i == 0 { 3 } else { 1 }) {
                     ui.add(Label::new(text(t)).wrap());
                 }
             });
-        }));
+        }) });
+        ui.data_mut(|d| d.insert_temp(id, done.response.rect.height()));
+        ui.add_space(2.0);
     }
 }
 
@@ -440,7 +525,7 @@ fn stats(ui: &mut Ui, look: &Look, cfg: &Config, live: Option<&Value>) {
         Ok(f) => Got::Ready(std::sync::Arc::new(serde_json::from_str(&std::fs::read_to_string(f).unwrap_or_default()).unwrap_or_default())), // saved spectator data, for testing
         Err(_) => info,
     };
-    let rows = player::rows(look, info.ok().map(|v| &**v), live);
+    let rows = player::rows(look, info.ok().map(|v| &**v), live, &cfg.riot_id);
     if rows.is_empty() {
         ui.label(heading("Looking up the players in this match"));
         ui.label(quiet(match (&info, cfg.riot_id.is_empty()) {
@@ -450,7 +535,7 @@ fn stats(ui: &mut Ui, look: &Look, cfg: &Config, live: Option<&Value>) {
         }));
         return;
     }
-    player::table(ui, look, &cfg.region, &rows, live.is_some());
+    player::board(ui, look, &cfg.region, &rows, live.is_some());
 }
 
 /// `--overlay-shot file --view teams|build|matchups|loading`: draw one overlay to a file, for checking the design.

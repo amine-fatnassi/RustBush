@@ -1,5 +1,6 @@
 // MOCK_OWNED=3 gives a free rune page; the default 2 are both taken. MOCK_PAGES="a,b*,c!" names the pages: * is in use, ! is a preset.
-// MOCK_QUEUE=480 is Swiftplay. MOCK_TURN=ban|pick|trade: my ban (Zed hovered, Katarina meant), my pick (Katarina hovered), or Lux traded in after locking Katarina.
+// MOCK_QUEUE=480 is Swiftplay, 450 ARAM, 2400 ARAM: Mayhem. MOCK_TURN=ban|pick|trade: my ban (Zed hovered, Katarina meant), my pick (Katarina hovered), or Lux traded in after locking Katarina.
+// MOCK_FROZEN=1 never answers the settings service or rune writes, as the real client does when it freezes.
 // Stand-in for the League client (LCU) and in-game API, for testing without League.
 // usage: node mock-league.js <league dir to create> <cert.pem> <key.pem> <phase file> [FaceCheck log dir]
 // Champ select replays the newest payload in FaceCheck's own logs; the match is synthetic. Prints every write it receives.
@@ -30,6 +31,11 @@ if (turn) {
 const eogRaw = last(/Info UPDATE: +(\{.*"lol_end_game_stats".*\})/g, (v) => v.info.end_game_lol.lol_end_game_stats);
 const eog = eogRaw && JSON.parse(eogRaw.info.end_game_lol.lol_end_game_stats);
 const queueId = Number(process.env.MOCK_QUEUE || 420);
+const aram = { 450: "ARAM", 2400: "KIWI" }[queueId];
+if (aram) {
+  Object.assign(session, { benchEnabled: true, actions: [], bans: {}, timer: { ...session.timer, phase: process.env.MOCK_TIMER || "FINALIZATION" } });
+  for (const p of [...session.myTeam, ...session.theirTeam]) p.assignedPosition = "";
+}
 const pages = (process.env.MOCK_PAGES || "Page 1*,Page 2").split(",").map((n, i) => ({ id: i + 1, name: n.replace(/[*!]/g, ""), isDeletable: !n.includes("!"),
   isEditable: !n.includes("!"), isActive: n.includes("*"), current: n.includes("*"), primaryStyleId: 8000, subStyleId: 8100, selectedPerkIds: [8005, 9111, 9104, 8014, 8139, 8135, 5005, 5008, 5001] }));
 const { gameName, tagLine } = me;
@@ -49,6 +55,10 @@ const live = {
   events: { Events: [{ EventID: 0, EventName: "GameStart", EventTime: 0 }] },
   gameData: { gameMode: "CLASSIC", gameTime: 0, mapName: "Map11", mapNumber: 11, mapTerrain: "Default" },
 };
+if (aram) {
+  live.gameData = { ...live.gameData, gameMode: aram, mapName: "Map12", mapNumber: 12 };
+  for (const p of live.allPlayers) p.position = "";
+}
 const phase = () => fs.readFileSync(phaseFile, "utf8").trim();
 const start = Date.now();
 const routes = {
@@ -58,7 +68,7 @@ const routes = {
   "/riotclient/region-locale": () => ({ region: "EUW", locale: "en_US" }),
   "/data-store/v1/install-dir": () => dir.replace(/\\/g, "/"),
   "/lol-champ-select/v1/session": () => phase() === "ChampSelect" ? session : null,
-  "/lol-gameflow/v1/session": () => ({ phase: phase(), map: { id: 11, gameMode: "CLASSIC", gameModeName: "Summoner's Rift" },
+  "/lol-gameflow/v1/session": () => ({ phase: phase(), map: { id: aram ? 12 : 11, gameMode: aram || "CLASSIC", gameModeName: "Summoner's Rift" },
     gameData: { gameId: eog?.gameId ?? 0, isCustomGame: false, queue: { id: queueId, type: "RANKED_SOLO_5x5" }, teamOne: session.myTeam, teamTwo: [], playerChampionSelections: [] } }),
   "/lol-lobby/v2/lobby": () => ({ gameConfig: { queueId, mapId: 11, gameMode: "CLASSIC", isCustom: false },
     localMember: { firstPositionPreference: "JUNGLE", secondPositionPreference: "MIDDLE", playerSlots: [] } }),
@@ -80,10 +90,11 @@ const tls = { cert: fs.readFileSync(cert), key: fs.readFileSync(key) };
 const lcu = https.createServer(tls, (req, res) => {
   const url = req.url.split("?")[0];
   if (req.headers.authorization !== "Basic " + Buffer.from("riot:mock").toString("base64")) return res.writeHead(401).end();
+  if (process.env.MOCK_FROZEN && (url.startsWith("/lol-settings") || (req.method !== "GET" && url.startsWith("/lol-perks")))) return console.log("HUNG", req.method, url);
   if (req.method !== "GET") {
     let body = "";
     req.on("data", (d) => (body += d)).on("end", () => {
-      console.log("WRITE", req.method, url, body);
+      console.log(Date.now() % 1e6, "WRITE", req.method, url, body);
       const page = url.startsWith("/lol-perks/v1/pages") && JSON.parse(body);
       if (page?.current) pages.forEach((p) => (p.current = false));
       if (page && req.method === "POST") pages.push({ ...page, id: 10 + pages.length, isDeletable: true });
@@ -101,6 +112,7 @@ const lcu = https.createServer(tls, (req, res) => {
   console.log("ready");
 });
 https.createServer(tls, (req, res) => {
+  if (process.env.MOCK_LOG_LIVE) console.log(Date.now(), "LIVE", req.url);
   const t = 60 + (Date.now() - start) / 1000;
   live.gameData.gameTime = t;
   live.activePlayer.currentGold = 500 + Math.floor(t) * 2;

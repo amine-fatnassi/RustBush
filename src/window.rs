@@ -154,7 +154,7 @@ impl ApplicationHandler<Duration> for Runner {
             return;
         }
         let side = self.start.side;
-        let (size, least) = if side { ((SIDE_W, 780.0), (SIDE_LEAST, 600.0)) } else { ((1280.0, 820.0), (1220.0, 660.0)) };
+        let (size, least) = if side { ((SIDE_W, 780.0), (SIDE_LEAST, 600.0)) } else { ((1280.0, 820.0), (1084.0, 660.0)) };
         // `RUSTBUSH_SIZE=360x600`: how a screenshot looks at another size.
         let asked = std::env::var("RUSTBUSH_SIZE").ok().and_then(|s| { let (w, h) = s.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) });
         let size = asked.unwrap_or(size);

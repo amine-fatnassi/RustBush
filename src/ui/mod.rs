@@ -15,7 +15,7 @@ use crate::{config::Config, league::{self, Build, Client}, net::Net, theme::*, t
 use common::Look;
 use egui::*;
 use serde_json::{json, Value};
-use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Screen { Home, Select, Champions, Stats, Playstyles, Postgame, Patch, Settings, Kit }
@@ -26,6 +26,9 @@ const NAV: [(Screen, &str, &str); 7] = [
 ];
 const BAR: f32 = 46.0;
 const RAIL: f32 = 196.0;
+/// On a narrow window the navigation shrinks to its icons, which keeps the page as wide as it was.
+const RAIL_SMALL: f32 = 60.0;
+const NARROW: f32 = 1220.0;
 
 /// What the League client is doing, refreshed by a background thread.
 #[derive(Default, Clone)]
@@ -38,13 +41,15 @@ pub struct League {
     pub rank: Value,
     pub session: Value,
     pub queue: u32,
+    pub aram: Option<bool>, // whether this draft is for ARAM or a variant; None until League says
     pub can_pick: Vec<u32>, // empty until League says
+    pub frozen: bool, // League can't save rune pages until it's restarted
 }
 
 fn follow_league(state: Arc<Mutex<League>>, ctx: Context) {
     let mut now = League::default();
     loop {
-        let old = (now.client.clone(), now.phase.clone(), now.session.clone(), now.riot_id.clone(), now.rank.clone());
+        let old = (now.client.clone(), now.phase.clone(), now.session.clone(), now.riot_id.clone(), now.rank.clone(), now.frozen, now.aram);
         now.client = now.client.take().filter(|c| c.phase().is_some()).or_else(league::find_client);
         if let Some(c) = now.client.clone() {
             now.phase = c.phase().unwrap_or_default();
@@ -69,17 +74,26 @@ fn follow_league(state: Arc<Mutex<League>>, ctx: Context) {
                 if now.can_pick.is_empty() {
                     now.can_pick = c.get("/lol-champ-select/v1/pickable-champion-ids").and_then(|v| Some(v.as_array()?.iter().map(common::u).collect())).unwrap_or_default();
                 }
-                if old.1 != "ChampSelect" {
-                    now.queue = c.get("/lol-gameflow/v1/session").map(|g| common::u(&g["gameData"]["queue"]["id"])).unwrap_or(0);
+                if old.1 != "ChampSelect" || now.aram.is_none() {
+                    let g = c.get("/lol-gameflow/v1/session").filter(|g| g["map"]["id"].is_u64());
+                    now.queue = g.as_ref().map_or(0, |g| common::u(&g["gameData"]["queue"]["id"]));
+                    now.aram = g.map(|g| league::is_aram(&g["map"]["id"], &g["map"]["gameMode"]));
                 }
             } else {
                 now.session = Value::Null;
+                now.aram = None;
                 now.can_pick.clear();
+            }
+            // Said early, while there's still time to restart before the draft.
+            if now.phase != old.1 && matches!(now.phase.as_str(), "Lobby" | "Matchmaking" | "ChampSelect") {
+                *state.lock().unwrap() = now.clone(); // the draft doesn't wait for the answer
+                ctx.request_repaint();
+                now.frozen = c.frozen();
             }
         } else {
             now = League::default();
         }
-        if old != (now.client.clone(), now.phase.clone(), now.session.clone(), now.riot_id.clone(), now.rank.clone()) {
+        if old != (now.client.clone(), now.phase.clone(), now.session.clone(), now.riot_id.clone(), now.rank.clone(), now.frozen, now.aram) {
             *state.lock().unwrap() = now.clone();
             ctx.request_repaint();
         }
@@ -93,26 +107,6 @@ fn follow_league(state: Arc<Mutex<League>>, ctx: Context) {
 
 type Note = (String, bool, Instant);
 
-const SHEET: f32 = 10.0;
-
-/// Round the sheet's corners over whatever scrolled or was painted into them, and draw its edge.
-fn sheet_edge(p: &Painter, r: Rect) {
-    for (corner, dir) in [(r.left_top(), vec2(1.0, 1.0)), (r.right_top(), vec2(-1.0, 1.0)), (r.right_bottom(), vec2(-1.0, -1.0)), (r.left_bottom(), vec2(1.0, -1.0))] {
-        let mid = corner + dir * SHEET;
-        let mut m = Mesh::default();
-        m.colored_vertex(corner, pal::deep());
-        for i in 0..=8 {
-            let a = i as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
-            m.colored_vertex(mid - vec2(dir.x * a.cos(), dir.y * a.sin()) * SHEET, pal::deep());
-        }
-        for i in 1..=8 {
-            m.add_triangle(0, i, i + 1);
-        }
-        p.add(m);
-    }
-    p.rect_stroke(r, SHEET, Stroke::new(1.0, pal::hair()), StrokeKind::Inside);
-}
-
 pub struct App {
     pub look: Look,
     pub cfg: Config,
@@ -121,7 +115,9 @@ pub struct App {
     pub screen: Screen,
     pub asks: Vec<Ask>,
     pub notes: Arc<Mutex<Vec<Note>>>,
-    page: Rect, // the sheet the current screen is on
+    pushing: Arc<AtomicBool>,
+    page: Rect, // where the current screen goes
+    dark: &'static str, // the dark theme to come back to from Daylight
     side: bool, // the narrow champ select window
     read_at: (Option<std::time::SystemTime>, Instant),
     search: String,
@@ -156,7 +152,7 @@ impl App {
         };
         let mut app = Self {
             look: Look::new(Net::new(ctx)), cfg: Config::load(), league, now: League::default(), screen, asks: vec![],
-            notes: Default::default(), page: Rect::NOTHING, side, read_at: (crate::config::changed_at(), Instant::now()), search: String::new(), champ: 0, match_id: String::new(), select: Default::default(),
+            notes: Default::default(), pushing: Default::default(), page: Rect::NOTHING, dark: "ember", side, read_at: (crate::config::changed_at(), Instant::now()), search: String::new(), champ: 0, match_id: String::new(), select: Default::default(),
             champions: Default::default(), stats: Default::default(), playstyles: Default::default(), postgame: Default::default(),
             home: Default::default(), patch: Default::default(), settings: Default::default(),
         };
@@ -213,18 +209,13 @@ impl App {
             return self.note("Swiftplay takes its runes from the lobby, so they can't be pushed here", false);
         }
         let runes = runes && !swift;
-        let (b, notes, on_d) = (b.clone(), self.notes.clone(), self.cfg.flash_on_d);
-        self.look.net.run(move |_| {
+        if self.pushing.swap(true, Relaxed) {
+            return self.note("Still pushing the last one", false);
+        }
+        let (b, notes, on_d, busy, ctx) = (b.clone(), self.notes.clone(), self.cfg.flash_on_d, self.pushing.clone(), self.look.net.ctx.clone());
+        // On its own thread: the shared ones can all be waiting for a slow download.
+        std::thread::spawn(move || {
             let (mut done, mut failed, mut lent) = (vec![], vec![], None);
-            if runes {
-                match league::push_runes(&client, &b, &name, drafting) {
-                    Ok(page) => {
-                        lent = page;
-                        done.push("runes");
-                    }
-                    Err(e) => failed.push(format!("Runes not pushed. {e}")),
-                }
-            }
             if items {
                 match league::push_items(&client, &b, champ, &key, &name) {
                     Ok(()) => done.push("items"),
@@ -237,6 +228,16 @@ impl App {
                     Err(e) => failed.push(format!("Spells not pushed. {e}")),
                 }
             }
+            // Last, because League can take its time over a rune page.
+            if runes {
+                match league::push_runes(&client, &b, &name, drafting) {
+                    Ok(page) => {
+                        lent = page;
+                        done.push("runes");
+                    }
+                    Err(e) => failed.push(format!("Runes not pushed. {e}")),
+                }
+            }
             if !done.is_empty() {
                 league::remember(champ, &b);
                 let mut says = format!("Pushed {} for {name}", done.join(", "));
@@ -246,14 +247,19 @@ impl App {
                 notes.lock().unwrap().push((says, true, Instant::now()));
             }
             notes.lock().unwrap().extend(failed.into_iter().map(|e| (e, false, Instant::now())));
+            busy.store(false, Relaxed);
+            ctx.request_repaint();
         });
     }
 
     // ---- Frame ----------------------------------------------------------------
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        let before = self.now.phase.clone();
+        let (before, froze) = (self.now.phase.clone(), self.now.frozen);
         self.now = self.league.lock().unwrap().clone();
+        if self.now.frozen && !froze {
+            self.note(league::FROZEN, false);
+        }
         if self.now.phase != before {
             if !self.now.phase.is_empty() && self.now.phase != "ChampSelect" {
                 league::draft_over();
@@ -289,14 +295,17 @@ impl App {
             ui.painter().rect_filled(all, 0.0, pal::bg());
             self.side_window(ui, all);
         } else {
-            self.bar(ui, Rect::from_min_size(all.min, vec2(all.width(), BAR)));
-            self.rail(ui, Rect::from_min_max(all.min + vec2(0.0, BAR), pos2(all.left() + RAIL, all.bottom())));
-            let page = Rect::from_min_max(all.min + vec2(RAIL, BAR), all.max - vec2(8.0, 8.0));
+            let wide = if all.width() < NARROW { RAIL_SMALL } else { RAIL };
+            ui.painter().rect_filled(all, 0.0, pal::bg());
+            self.bar(ui, Rect::from_min_size(all.min, vec2(all.width(), BAR)), wide);
+            self.rail(ui, Rect::from_min_max(all.min + vec2(0.0, BAR), pos2(all.left() + wide, all.bottom())));
+            let page = Rect::from_min_max(all.min + vec2(wide, BAR), all.max);
             self.page = page;
-            ui.painter().rect_filled(page, SHEET, pal::bg());
-            let area = Rect::from_min_max(page.min + vec2(EDGE, EDGE - 4.0), page.max - vec2(EDGE, 0.0));
+            // Home's artwork reaches the page's edges.
+            let area = if self.screen == Screen::Home { Rect::from_min_max(page.min + vec2(14.0, 0.0), page.max - vec2(14.0, 0.0)) } else { Rect::from_min_max(page.min + vec2(EDGE, PAD), page.max - vec2(EDGE, 0.0)) };
             // On a big screen the page stays a readable width, in the middle.
-            let area = area.shrink2(vec2(((area.width() - 1200.0) / 2.0).max(0.0).floor(), 0.0));
+            let most = if self.screen == Screen::Home { 1480.0 } else { 1200.0 };
+            let area = area.shrink2(vec2(((area.width() - most) / 2.0).max(0.0).floor(), 0.0));
             ui.scope_builder(UiBuilder::new().max_rect(area).id_salt(self.screen as u8), |ui| { ui.set_clip_rect(page); match self.screen {
                 Screen::Home => self.home(ui),
                 Screen::Select => self.champ_select(ui),
@@ -308,7 +317,9 @@ impl App {
                 Screen::Settings => self.settings(ui),
                 Screen::Kit => self.kit(ui),
             }});
-            sheet_edge(ui.painter(), page);
+            let edge = Stroke::new(1.0, pal::hair());
+            ui.painter().vline(page.left() - 0.5, page.y_range(), edge);
+            ui.painter().hline(all.x_range(), page.top() - 0.5, edge);
         }
         // One window pushes on lock-in: the side one if it's open, else this one.
         if self.side || self.now.phase != "ChampSelect" || !tray::side_is_open() {
@@ -323,7 +334,7 @@ impl App {
             (_, "ChampSelect") => ("In champ select", pal::accent()),
             (_, "InProgress") => ("In a match", pal::accent()),
             (_, "Matchmaking") => ("In queue", pal::win()),
-            _ => ("Connected to League", pal::win()),
+            _ => ("Connected", Color32::from_rgb(0x3C, 0xC4, 0x5E)),
         }
     }
 
@@ -351,24 +362,35 @@ impl App {
             let ink = match (&what, hot) { (Ask::Close, true) => Color32::WHITE, (_, true) => pal::ink(), _ => pal::muted() };
             ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, icons(if matches!(what, Ask::Maximize) { 11.5 } else { 14.5 }), ink);
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
-            if resp.clicked() {
+            if focus_in(ui, resp, ROUND).clicked() {
                 self.asks.push(what);
             }
         }
     }
 
-    fn bar(&mut self, ui: &mut Ui, rect: Rect) {
+    fn bar(&mut self, ui: &mut Ui, rect: Rect, rail: f32) {
         self.drag(ui, rect, true);
-        self.find_champion(ui, Rect::from_min_size(pos2(rect.left() + RAIL, rect.top() + 8.0), vec2(280.0, 30.0)));
-        let right = rect.with_min_x(rect.left() + RAIL + 300.0);
+        self.find_champion(ui, Rect::from_min_size(pos2(rect.left() + rail + EDGE, rect.top() + 8.0), vec2(280.0, 30.0)));
+        let right = rect.with_min_x(rect.left() + rail + EDGE + 300.0);
         ui.scope_builder(UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             self.window_buttons(ui, BAR - 8.0, true);
             ui.add_space(12.0);
             let live = self.now.phase == "ChampSelect";
-            let press = if live { primary_icon } else { button_icon };
-            if press(ui, ic::SIDE, "Champ select window", vec2(0.0, 30.0)).on_hover_text("Open the small window that sits next to League").clicked() {
+            let open = if live { primary_icon(ui, ic::SIDE, "Champion select", vec2(0.0, 30.0)) } else { icon_button(ui, ic::SIDE, "Champion select window") };
+            if open.clicked() {
                 tray::open_side(false);
+            }
+            ui.add_space(8.0);
+            let dark = pal::now().dark;
+            if dark {
+                self.dark = pal::now().key;
+            }
+            if icon_button(ui, if dark { ic::MOON } else { ic::SUN }, if dark { "Switch to the light theme" } else { "Switch to the dark theme" }).clicked() {
+                self.cfg.theme = if dark { "day" } else { self.dark }.into();
+                pal::set(&self.cfg.theme);
+                apply(ui.ctx());
+                self.save();
             }
         });
     }
@@ -376,35 +398,38 @@ impl App {
     /// Who you are, and whether League is there.
     fn account(&mut self, ui: &mut Ui, r: Rect) {
         let resp = ui.interact(r, Id::unique("account"), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(r, ROUND, pal::surface());
-        }
+        let small = r.width() < 100.0;
+        ui.painter().rect(r, ROUND_CARD, if resp.hovered() { pal::raised() } else { pal::surface() }, Stroke::new(1.0, pal::hair()), StrokeKind::Inside);
         let (says, color) = self.status();
         let known = !self.cfg.riot_id.is_empty();
-        let icon = Rect::from_min_size(r.min + vec2(8.0, 8.0), Vec2::splat(30.0));
+        let icon = if small { Rect::from_center_size(r.center(), Vec2::splat(30.0)) } else { Rect::from_min_size(r.min + vec2(10.0, 11.0), Vec2::splat(32.0)) };
         let me = if known { self.me() } else { crate::net::Got::Loading };
         match me.ok().and_then(|m| m["profileIconId"].as_u64()) {
-            Some(i) => self.look.pic_at(ui, icon, &self.look.net.profile_url(i), 15.0),
+            Some(i) => self.look.pic_at(ui, icon, &self.look.net.profile_url(i), 16.0),
             None => {
-                ui.painter().circle_filled(icon.center(), 15.0, pal::raised());
+                ui.painter().circle_filled(icon.center(), icon.width() / 2.0, pal::raised());
                 ui.painter().text(icon.center(), Align2::CENTER_CENTER, ic::USER, icons(14.0), pal::muted());
             }
         }
-        ui.painter().circle(icon.right_bottom() - vec2(3.0, 3.0), 4.5, color, Stroke::new(2.0, pal::deep()));
-        let p = ui.painter().with_clip_rect(r.with_max_x(r.right() - 6.0));
         let name = if known { self.cfg.riot_id.split('#').next().unwrap_or("") } else { "Not signed in" };
-        p.text(r.min + vec2(48.0, 7.0), Align2::LEFT_TOP, name, strong(BODY), pal::ink());
-        p.text(r.min + vec2(48.0, 24.0), Align2::LEFT_TOP, says, body(SMALL), pal::muted());
-        if focus_ring(resp).on_hover_text("Your profile").clicked() {
+        if small {
+            ui.painter().circle(icon.right_bottom() - vec2(3.0, 3.0), 4.5, color, Stroke::new(2.0, pal::surface()));
+        } else {
+            let x = icon.right() + 10.0;
+            fit(ui, pos2(x, r.top() + 10.0), Align2::LEFT_TOP, r.right() - x - 8.0, name, strong(BODY), pal::ink());
+            ui.painter().circle_filled(pos2(x + 3.0, r.top() + 36.0), 3.0, color);
+            fit(ui, pos2(x + 11.0, r.top() + 36.0), Align2::LEFT_CENTER, r.right() - x - 17.0, says, body(SMALL), pal::muted());
+        }
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Your profile"));
+        let tip = if small { format!("{name}. {says}") } else { "Your profile".into() };
+        if focus_ring(resp).on_hover_text(tip).clicked() {
             self.screen = Screen::Home;
         }
     }
 
     /// Jump to a champion from anywhere. Ctrl+K puts the cursor here.
     fn find_champion(&mut self, ui: &mut Ui, rect: Rect) {
-        let r = ui.put(rect, field(&mut self.search, "Find a champion").margin(Margin { left: 32, right: 10, top: 7, bottom: 7 }));
-        ui.painter().rect_stroke(rect, ROUND, Stroke::new(1.0, if r.has_focus() { pal::accent() } else { pal::hair() }), StrokeKind::Inside);
-        ui.painter().text(pos2(rect.left() + 17.0, rect.center().y), Align2::CENTER_CENTER, ic::SEARCH, icons(14.0), pal::muted());
+        let r = search_box(ui, rect, &mut self.search, "Search for a champion");
         if self.search.is_empty() && !r.has_focus() {
             ui.painter().text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, "Ctrl K", body(SMALL), pal::muted());
         }
@@ -418,10 +443,9 @@ impl App {
         if q.is_empty() {
             return;
         }
-        let mut found: Vec<(u32, String)> = self.look.champs().into_iter().filter(|c| common::squash(&c.1).contains(&q)).collect();
-        found.sort_by_key(|c| !common::squash(&c.1).starts_with(&q));
+        let mut found = self.look.find(&q);
         found.truncate(7);
-        let mut go = found.first().map(|c| c.0).filter(|_| r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+        let mut go = found.first().copied().filter(|_| r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
         Area::new(Id::unique("found")).order(Order::Foreground).fixed_pos(rect.left_bottom() + vec2(0.0, 6.0)).show(ui.ctx(), |ui| {
             Frame::popup(ui.style()).inner_margin(6).show(ui, |ui| {
                 ui.set_width(rect.width() - 12.0);
@@ -429,13 +453,13 @@ impl App {
                 if found.is_empty() {
                     ui.label(quiet("No champion by that name"));
                 }
-                for (id, name) in &found {
+                for id in &found {
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
                     if resp.hovered() {
                         ui.painter().rect_filled(r, ROUND, pal::line());
                     }
                     self.look.pic_at(ui, Rect::from_min_size(r.min + vec2(5.0, 5.0), Vec2::splat(24.0)), &self.look.champ_url(*id), 5.0);
-                    ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, name, strong(BODY), pal::ink());
+                    ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, self.look.champ_name(*id), strong(BODY), pal::ink());
                     if focus_ring(resp).clicked() {
                         go = Some(*id);
                     }
@@ -450,28 +474,63 @@ impl App {
     }
 
     fn rail(&mut self, ui: &mut Ui, rect: Rect) {
+        // Dusk over the brush, between the links and you.
+        let links = rect.top() + 12.0 + (NAV.len() + 1) as f32 * 42.0;
+        let art = Rect::from_min_max(pos2(rect.left(), links - 30.0), pos2(rect.right() - 1.0, rect.bottom() - 66.0));
+        if rect.width() > 100.0 && pal::now().key == "ember" && art.height() > 120.0 {
+            let id = Id::unique("dusk");
+            let t = ui.ctx().data(|d| d.get_temp::<TextureHandle>(id)).unwrap_or_else(|| {
+                let img = image::load_from_memory(include_bytes!("../../assets/dusk.jpg")).unwrap().to_rgba8();
+                let t = ui.ctx().load_texture("dusk", ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img), TextureOptions::LINEAR);
+                ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
+                t
+            });
+            let p = ui.painter().with_clip_rect(art);
+            let tall = art.width() * 870.0 / 414.0;
+            let mut m = Mesh::with_texture(t.id());
+            m.add_rect_with_uv(Rect::from_min_max(pos2(art.left(), art.bottom() - tall), art.max), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            p.add(m);
+            let top = art.top().max(art.bottom() - tall);
+            fade(&p, Rect::from_min_max(pos2(art.left(), top), pos2(art.right(), top + art.height().min(tall) * 0.45)), pal::bg(), Color32::TRANSPARENT, true);
+            fade(&p, art.with_min_y(art.bottom() - 40.0), Color32::TRANSPARENT, pal::bg(), true);
+        }
         // The logo sits in the top bar's band, above the links.
+        let small = rect.width() < 100.0;
         let top = rect.top() - BAR / 2.0;
-        mark(ui, Rect::from_center_size(pos2(rect.left() + 24.0, top), Vec2::splat(24.0)));
-        ui.painter().text(pos2(rect.left() + 43.0, top), Align2::LEFT_CENTER, "RustBush", title(15.0), pal::ink());
-        let row = |y: f32| Rect::from_min_size(pos2(rect.left() + 8.0, y), vec2(rect.width() - 16.0, 32.0));
+        mark(ui, Rect::from_center_size(pos2(rect.left() + 30.0, top), Vec2::splat(26.0)));
+        if !small {
+            ui.painter().text(pos2(rect.left() + 51.0, top), Align2::LEFT_CENTER, "RustBush", title(16.0), pal::ink());
+        }
         for (i, (s, icon, name)) in NAV.into_iter().chain([(Screen::Settings, ic::GEAR, "Settings")]).enumerate() {
-            let r = row(if i == NAV.len() { rect.bottom() - 100.0 } else { rect.top() + 4.0 + i as f32 * 34.0 });
+            let r = Rect::from_min_size(pos2(rect.left(), rect.top() + 12.0 + i as f32 * 42.0), vec2(rect.width() - 10.0, 38.0));
             let resp = ui.interact(r, Id::unique(("rail", i)), Sense::click());
             let on = self.screen == s;
             let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.12);
+            let right = CornerRadius { nw: 0, sw: 0, ne: ROUND as u8, se: ROUND as u8 };
             if t > 0.0 || resp.hovered() {
-                ui.painter().rect_filled(r, ROUND, mix(if resp.hovered() { pal::surface() } else { pal::deep() }, pal::raised(), t));
+                ui.painter().rect_filled(r, right, mix(if resp.hovered() { pal::surface() } else { pal::bg() }, mix(pal::bg(), pal::accent(), 0.15), t));
+            }
+            if t > 0.0 {
+                let h = r.height() * t;
+                fade(ui.painter(), r.with_max_x(r.left() + r.width() * 0.6), pal::accent().gamma_multiply(0.22 * t), Color32::TRANSPARENT, false);
+                let edge = Rect::from_center_size(pos2(r.left() + 1.5, r.center().y), vec2(3.0, h));
+                glow(ui.painter(), edge, 1.0, pal::accent().gamma_multiply(0.6), 14);
+                glow(ui.painter(), Rect::from_center_size(pos2(r.left() + 30.0, r.center().y), Vec2::splat(8.0)), 4.0, pal::accent().gamma_multiply(0.35), 18);
+                ui.painter().rect_filled(edge, 0.0, pal::accent());
             }
             let ink = if on || resp.hovered() { pal::ink() } else { pal::muted() };
-            ui.painter().text(pos2(r.left() + 18.0, r.center().y), Align2::CENTER_CENTER, icon, icons(16.0), if on { pal::accent() } else { ink });
-            ui.painter().text(pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, name, strong(BODY), ink);
+            ui.painter().text(pos2(r.left() + 30.0, r.center().y), Align2::CENTER_CENTER, icon, icons(17.0), if on { pal::accent() } else { ink });
+            if !small {
+                ui.painter().text(pos2(r.left() + 51.0, r.center().y), Align2::LEFT_CENTER, name, strong(LARGE), ink);
+            }
             resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, name));
-            if focus_ring(resp).clicked() {
+            let resp = focus_ring(resp);
+            let resp = if small { resp.on_hover_text(name) } else { resp };
+            if resp.clicked() {
                 self.screen = s;
             }
         }
-        self.account(ui, Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 58.0), vec2(rect.width() - 16.0, 46.0)));
+        self.account(ui, Rect::from_min_max(pos2(rect.left() + 8.0, rect.bottom() - 62.0), rect.max - vec2(8.0, 8.0)));
     }
 
     fn toasts(&mut self, ctx: &Context) {
@@ -498,27 +557,12 @@ impl App {
     }
 
     /// Search box plus a grid of champions. Returns the one clicked.
-    pub fn champion_grid(&self, ui: &mut Ui, search: &mut String, size: f32, only: Option<&[u32]>) -> Option<u32> {
+    pub fn champion_grid(&self, ui: &mut Ui, search: &mut String, size: f32) -> Option<u32> {
         ui.add(field(search, "Search champions").desired_width(f32::INFINITY));
-        let q = common::squash(search);
-        let mut hit = None;
+        let found = self.look.find(search);
         ScrollArea::vertical().auto_shrink([false, false]).id_salt("champions").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::splat(6.0);
-                for (id, name) in self.look.champs() {
-                    if !common::squash(&name).contains(&q) || only.is_some_and(|o| !o.contains(&id)) {
-                        continue;
-                    }
-                    let r = self.look.champ_pic(ui, id, size);
-                    if r.hovered() {
-                        ui.painter().rect_stroke(r.rect, size * 0.18, Stroke::new(2.0, pal::ink()), StrokeKind::Inside);
-                    }
-                    if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        hit = Some(id);
-                    }
-                }
-            });
-        });
-        hit
+            ui.set_max_width(ui.available_width() - 8.0);
+            self.look.roster(ui, &found, size, 0)
+        }).inner
     }
 }

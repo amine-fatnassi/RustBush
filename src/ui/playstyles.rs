@@ -51,7 +51,7 @@ impl App {
                 }
             });
             let mut s = std::mem::take(&mut self.playstyles.search);
-            if let Some(id) = self.champion_grid(ui, &mut s, 52.0, None) {
+            if let Some(id) = self.champion_grid(ui, &mut s, 52.0) {
                 self.playstyles.edit = Some((id, None, blank()));
                 self.playstyles.choosing = false;
             }

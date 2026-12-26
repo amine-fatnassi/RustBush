@@ -44,7 +44,7 @@ impl App {
             }
             ui.label(RichText::new("All champions").font(strong(LARGE)));
             let mut search = std::mem::take(&mut self.stats.search);
-            if let Some(id) = self.champion_grid(ui, &mut search, 42.0, None) {
+            if let Some(id) = self.champion_grid(ui, &mut search, 42.0) {
                 self.champ = id;
             }
             self.stats.search = search;

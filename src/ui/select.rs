@@ -44,6 +44,9 @@ pub struct State {
     action: Option<(i64, bool, u32)>, // the action it's my turn for, whether it's a ban, and the champion hovered for it
     pushed_for: String,
     view: View,
+    detail: bool,  // Build shows the whole build, not the champions to choose from
+    seen: u32,     // the champion the running draft last opened the build for
+    by_role: bool, // list only champions played in the chosen role
 }
 
 impl State {
@@ -54,13 +57,17 @@ impl State {
         self.enemies = [0, 0, 238, 0, 0];
         self.view = match sub { "picks" | "bans" | "matchups" => View::Picks, "teams" | "picker" => View::Teams, "tips" => View::Tips, _ => View::Build };
         self.tab = match sub { "bans" => Tab::Bans, "matchups" => Tab::Matchups, _ => Tab::Picks };
+        self.detail = !matches!(sub, "browse" | "start");
+        if sub == "start" {
+            (self.mine, self.allies, self.enemies) = (0, [0; 5], [0; 5]);
+        }
         if sub == "picker" {
             self.picking = Some(Slot::Enemy(0));
         }
     }
 
     /// Copy the running draft into the board.
-    fn read(&mut self, s: &Value) {
+    fn read(&mut self, s: &Value, aram: bool) {
         let cell = &s["localPlayerCellId"];
         let team = |k: &str| s[k].as_array().cloned().unwrap_or_default();
         self.allies = [0; 5];
@@ -71,6 +78,8 @@ impl State {
             if p["cellId"] == *cell {
                 if !r.is_empty() {
                     self.role = r.into();
+                } else if aram {
+                    self.role = ROLES[i.min(4)].0.into(); // no roles here: just your place in the list
                 }
                 self.mine = if champ > 0 { champ } else { u(&p["championPickIntent"]) };
                 self.locked = false;
@@ -102,18 +111,21 @@ impl State {
                 }
             }
         }
-        // Modes that deal you a champion have no pick to complete.
-        if s["actions"].as_array().is_none_or(|a| a.is_empty()) && self.mine > 0 {
+        // Modes that deal you a champion have no pick to complete, and with a bench it can still change after one.
+        if (s["benchEnabled"] == true || s["actions"].as_array().is_none_or(|a| a.is_empty())) && self.mine > 0 {
             self.locked = s["timer"] == "FINALIZATION";
         }
     }
 }
 
+/// Every portrait in the side window's lists.
+const TILE: f32 = 60.0;
+
 /// One part of the side window's page: room above and below, then a hairline.
 fn part(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    ui.add_space(13.0);
+    ui.add_space(10.0);
     ui.scope(add);
-    ui.add_space(14.0);
+    ui.add_space(10.0);
     rule(ui);
 }
 
@@ -134,15 +146,28 @@ impl App {
         self.now.session.is_object() && !self.now.session["myTeam"].is_null()
     }
 
+    /// Drafting for ARAM or a variant like Mayhem, where lanes mean nothing and builds are their own.
+    fn aram(&self) -> bool {
+        self.now.aram == Some(true)
+    }
+
+    /// Where the builds on offer come from, to say how loading them goes.
+    fn source(&self, champ: u32) -> Got {
+        if self.aram() { self.look.net.aram(champ) } else { self.look.net.part("playStyles", &[], champ.to_string()) }
+    }
+
     /// The playstyles on offer: yours first, then FaceCheck's for this role.
     fn styles(&self, champ: u32, role: &str) -> Vec<Build> {
-        let map = if self.now.queue == 450 { 12 } else { 11 };
+        let map = if self.aram() { 12 } else { 11 };
         let fits = |b: &Build| b.map == map && (map == 12 || role.is_empty() || b.roles.is_empty() || b.roles.iter().any(|r| r == role));
         let mut all: Vec<Build> = self.cfg.builds.get(&champ).into_iter().flatten().filter(|b| fits(b)).cloned().collect();
         let theirs = self.look.builds(champ);
         let good: Vec<Build> = theirs.iter().filter(|b| fits(b)).cloned().collect();
         // Off-role: any build beats none.
         all.extend(if good.is_empty() { theirs.into_iter().filter(|b| b.map == map).collect() } else { good });
+        if self.aram() {
+            all.extend(self.look.aram(champ));
+        }
         all
     }
 
@@ -159,11 +184,17 @@ impl App {
             self.select.pushed_for.clear();
             return;
         }
+        if self.now.aram.is_none() {
+            return; // not before it's known which map the build is for
+        }
         let s = self.now.session.clone();
-        self.select.read(&s);
+        self.select.read(&s, self.aram());
         let game = format!("{}{}", s["gameId"], self.select.mine);
         if !self.select.locked || self.select.mine == 0 || self.select.pushed_for == game {
             return;
+        }
+        if self.pushing.load(std::sync::atomic::Ordering::Relaxed) {
+            return; // once the push under way is done
         }
         let styles = self.styles(self.select.mine, &self.select.role);
         let i = if self.select.style_for == (self.select.mine, self.select.role.clone()) { self.select.style } else { 0 };
@@ -180,7 +211,7 @@ impl App {
         let live = self.drafting();
         if live {
             let s = self.now.session.clone();
-            self.select.read(&s);
+            self.select.read(&s, self.now.aram == Some(true));
         } else {
             (self.select.action, self.select.locked) = (None, false); // left over from the last draft
         }
@@ -250,7 +281,7 @@ impl App {
                 self.look.pic_at(ui, Rect::from_min_size(r.min + vec2(0.0, 4.0), Vec2::splat(32.0)), &self.look.champ_url(champ), 5.0);
                 let name = if champ > 0 { self.look.champ_name(champ) } else if live { "Not picked".into() } else { "Choose".into() };
                 ui.painter().text(r.min + vec2(41.0, 5.0), Align2::LEFT_TOP, name, strong(BODY), if me { pal::accent() } else if champ > 0 { pal::ink() } else { pal::muted() });
-                let sub = if me { "You" } else if enemy && live { "" } else { ROLES[i].1 };
+                let sub = if me { "You" } else if (enemy || self.aram()) && live { "" } else { ROLES[i].1 };
                 ui.painter().text(r.min + vec2(41.0, 21.0), Align2::LEFT_TOP, sub, body(SMALL), pal::muted());
                 if !live && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     self.select.search.clear();
@@ -291,16 +322,21 @@ impl App {
                     self.select.picking = None;
                 });
             });
-            let mut search = std::mem::take(&mut self.select.search);
-            let hit = self.champion_grid(ui, &mut search, 42.0, None);
-            self.select.search = search;
-            if let Some(id) = hit {
-                match slot {
-                    Slot::Ally(i) if ROLES[i].0 == self.select.role => self.select.mine = id,
-                    Slot::Ally(i) => self.select.allies[i] = id,
-                    Slot::Enemy(i) => self.select.enemies[i] = id,
+            // The side window has its search field at the top.
+            let hit = if self.side {
+                let found = self.listed(live);
+                if found.is_empty() {
+                    ui.label(quiet(if self.select.by_role { "No champion by that name in this role. The filter next to the search shows the rest." } else { "No champion by that name." }));
                 }
-                self.select.picking = None;
+                scroll(ui, "picker", |ui| self.look.roster(ui, &found, TILE, 0))
+            } else {
+                let mut search = std::mem::take(&mut self.select.search);
+                let hit = self.champion_grid(ui, &mut search, 42.0);
+                self.select.search = search;
+                hit
+            };
+            if let Some(id) = hit {
+                self.fill(slot, id);
             }
             return;
         }
@@ -398,6 +434,17 @@ impl App {
         }
     }
 
+    /// Put a champion in the slot being chosen for.
+    fn fill(&mut self, slot: Slot, id: u32) {
+        match slot {
+            Slot::Ally(i) if ROLES[i].0 == self.select.role => self.select.mine = id,
+            Slot::Ally(i) => self.select.allies[i] = id,
+            Slot::Enemy(i) => self.select.enemies[i] = id,
+        }
+        self.select.picking = None;
+        self.select.search.clear();
+    }
+
     /// Lane win rates against each opponent, hardest first.
     pub(super) fn matchups(&self, champ: u32, role: &str, sections: &mut Vec<(String, Vec<(u32, f32)>)>) -> Got {
         let got = self.look.net.url(format!("{}/api/v1/csMatchups/{champ}", crate::net::STATIC));
@@ -478,8 +525,8 @@ impl App {
         });
         ui.add_space(4.0);
         if styles.is_empty() {
-            let got = self.look.net.part("playStyles", &[], champ.to_string());
-            self.look.show(ui, &got, |ui, _| drop(ui.label(quiet("FaceCheck has no playstyles for this champion here. You can make your own under My playstyles."))));
+            let got = self.source(champ);
+            self.look.show(ui, &got, |ui, _| drop(ui.label(quiet("There are no playstyles for this champion here. You can make your own under My playstyles."))));
             return;
         }
         ui.horizontal_wrapped(|ui| {
@@ -557,12 +604,12 @@ impl App {
     // ---- The side window --------------------------------------------------------
 
     pub(super) fn side_window(&mut self, ui: &mut Ui, all: Rect) {
-        const HEAD: f32 = 42.0;
+        const HEAD: f32 = 44.0;
         const FOOT: f32 = 88.0;
         let live = self.drafting();
         if live {
             let s = self.now.session.clone();
-            self.select.read(&s);
+            self.select.read(&s, self.now.aram == Some(true));
         } else {
             (self.select.action, self.select.locked) = (None, false); // left over from the last draft
         }
@@ -579,16 +626,17 @@ impl App {
         self.select.style = self.select.style.min(styles.len().saturating_sub(1));
         let chosen = styles.get(self.select.style).cloned();
 
-        // The champion's own artwork carries the header.
-        let hero = Rect::from_min_size(all.min + vec2(0.0, HEAD), vec2(all.width(), 78.0));
-        if champ > 0 {
-            self.look.art(ui, champ, Rect::from_min_max(pos2(all.left() + 60.0, all.top()), pos2(all.right(), hero.bottom())));
+        // A champion you show in the draft opens its build by itself, once.
+        if !live {
+            self.select.seen = 0;
+        } else if champ > 0 && champ != self.select.seen {
+            (self.select.seen, self.select.detail) = (champ, true);
         }
+
         let bar = Rect::from_min_size(all.min, vec2(all.width(), HEAD));
-        fade(ui.painter(), bar, pal::bg().gamma_multiply(0.85), Color32::TRANSPARENT, true); // the buttons stay readable over bright art
         self.drag(ui, bar, false);
-        mark(ui, Rect::from_center_size(pos2(bar.left() + 27.0, bar.center().y), Vec2::splat(22.0)));
-        ui.painter().text(pos2(bar.left() + 44.0, bar.center().y), Align2::LEFT_CENTER, "RustBush", title(LARGE), pal::ink());
+        mark(ui, Rect::from_center_size(pos2(bar.left() + 28.0, bar.center().y), Vec2::splat(24.0)));
+        ui.painter().text(pos2(bar.left() + 47.0, bar.center().y), Align2::LEFT_CENTER, "Champion select", title(15.0), pal::ink());
         ui.scope_builder(UiBuilder::new().max_rect(bar).layout(Layout::right_to_left(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             self.window_buttons(ui, HEAD, false);
@@ -598,48 +646,102 @@ impl App {
             }
         });
 
-        let inner = hero.shrink2(vec2(PAD, 0.0));
-        let p = ui.painter().clone();
-        p.text(inner.min + vec2(0.0, 0.0), Align2::LEFT_TOP, if champ > 0 { self.look.champ_name(champ) } else { "Choose a champion".into() }, title(DISPLAY), pal::ink());
         // Your role, then where the draft stands.
-        let at = Rect::from_min_size(inner.min + vec2(0.0, 36.0), vec2(inner.width(), 28.0));
-        ui.scope_builder(UiBuilder::new().max_rect(at).layout(Layout::left_to_right(Align::Center)), |ui| {
-            ui.spacing_mut().interact_size.y = 26.0;
+        let inner = all.shrink2(vec2(PAD, 0.0));
+        let row = Rect::from_min_size(pos2(inner.left(), bar.bottom() + 4.0), vec2(inner.width(), TALL));
+        ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.spacing_mut().interact_size.y = TALL;
             let old = ROLES.iter().position(|r| r.0 == self.select.role).unwrap_or(2);
             let mut now = old;
-            ComboBox::from_id_salt("role").width(84.0).selected_text(bold(ROLES[old].1)).show_ui(ui, |ui| for (i, r) in ROLES.iter().enumerate() {
+            ComboBox::from_id_salt("role").width(108.0).icon(|ui, r, _, _| { ui.painter().text(r.center(), Align2::CENTER_CENTER, ic::DOWN, icons(15.0), pal::muted()); }).selected_text({
+                let mut j = text::LayoutJob::default();
+                j.append(ic::DRAFT, 0.0, TextFormat { valign: Align::Center, ..TextFormat::simple(icons(14.0), pal::muted()) });
+                j.append(if self.aram() { "ARAM" } else { ROLES[old].1 }, 9.0, TextFormat { valign: Align::Center, ..TextFormat::simple(strong(BODY), pal::ink()) });
+                j
+            }).show_ui(ui, |ui| for (i, r) in ROLES.iter().enumerate() {
                 ui.selectable_value(&mut now, i, r.1);
-            });
+            }).response.on_hover_text("Your role");
             if now != old {
                 if !live {
                     self.select.allies.swap(old, now);
                 }
                 self.select.role = ROLES[now].0.into();
             }
-            ui.label(RichText::new(if live { self.turn(live) } else { "Not in champ select" }).font(strong(BODY)).color(if self.select.action.is_some() { pal::accent() } else { pal::muted() }));
         });
-        if live {
-            let at = Rect::from_min_max(pos2(inner.left() + 130.0, inner.top() + 34.0), pos2(inner.right(), inner.top() + 66.0));
-            ui.scope_builder(UiBuilder::new().max_rect(at).layout(Layout::right_to_left(Align::Center)), |ui| self.lock_button(ui));
-        }
+        let (says, tip, ink) = match (live, &self.now.client) {
+            (true, _) => (self.turn(live), "", if self.select.action.is_some() { pal::accent() } else { pal::ink() }),
+            (_, Some(_)) => ("Waiting for draft", "When champ select starts, your role and champion show up here by themselves", pal::muted()),
+            _ => ("League is closed", "Look up any build meanwhile. Once League is open, your draft shows up here by itself", pal::muted()),
+        };
+        ui.scope_builder(UiBuilder::new().max_rect(row.with_min_x(row.left() + 136.0)).layout(Layout::right_to_left(Align::Center)), |ui| {
+            self.lock_button(ui);
+            let g = ui.painter().layout_no_wrap(says.into(), strong(SMALL), ink);
+            if ui.available_width() < g.size().x + 14.0 {
+                return; // a long name on the Ban button already says whose turn it is
+            }
+            let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 14.0, 24.0), Sense::hover());
+            ui.painter().circle_filled(pos2(r.left() + 4.0, r.center().y), 3.0, if live { ink } else { pal::line() });
+            ui.painter().galley(pos2(r.left() + 14.0, r.center().y - g.size().y / 2.0), g, ink);
+            if !tip.is_empty() {
+                resp.on_hover_text(tip);
+            }
+        });
 
-        let page = Rect::from_min_max(pos2(inner.left(), inner.bottom()), pos2(inner.right(), all.bottom()));
-        let foot = chosen.is_some() && self.select.view == View::Build;
+        // Finding a champion works from every tab.
+        let row = Rect::from_min_size(pos2(inner.left(), row.bottom() + 8.0), vec2(inner.width(), 36.0));
+        let mut search = std::mem::take(&mut self.select.search);
+        let r = search_box(ui, row.with_max_x(row.right() - 44.0), &mut search, "Search champions...");
+        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::K)) {
+            r.request_focus();
+        }
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            search.clear();
+        }
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        self.select.search = search;
+        let only = self.select.by_role;
+        let at = row.with_min_x(row.right() - 36.0);
+        let f = ui.interact(at, Id::unique("by role"), Sense::click());
+        let fill = if only { mix(pal::surface(), pal::accent(), 0.16) } else if f.hovered() { pal::raised() } else { pal::surface() };
+        ui.painter().rect(at, ROUND, fill, Stroke::new(1.0, if only { mix(pal::surface(), pal::accent(), 0.5) } else { pal::line() }), StrokeKind::Inside);
+        ui.painter().text(at.center(), Align2::CENTER_CENTER, ic::FUNNEL, icons(15.0), if only { pal::accent() } else { pal::muted() });
+        f.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, only, "Only champions for my role"));
+        let role_now = role_name(self.wanted(live));
+        if focus_ring(f).on_hover_text(if only { "Show every champion".into() } else { format!("Show only {role_now} champions") }).clicked() {
+            self.select.by_role = !only;
+            if live || self.select.picking.is_none() {
+                (self.select.view, self.select.detail) = (View::Build, false);
+            }
+        }
+        let looking = !squash(&self.select.search).is_empty();
+        let picking = self.select.picking.filter(|_| !live);
+        if enter && looking {
+            if let Some(id) = self.listed(live).first().copied() {
+                match picking {
+                    Some(slot) => self.fill(slot, id),
+                    None => self.choose(id, live),
+                }
+            }
+        }
+        let inner = Rect::from_min_max(pos2(inner.left(), row.bottom() + 4.0), inner.max);
+
+        let page = Rect::from_min_max(pos2(inner.left(), inner.top()), pos2(inner.right(), all.bottom()));
+        let foot = chosen.is_some() && self.select.view == View::Build && self.select.detail && !looking && picking.is_none();
         let page = page.with_max_y(all.bottom() - if foot { FOOT } else { 0.0 });
         ui.scope_builder(UiBuilder::new().max_rect(page), |ui| {
-            if !live && self.select.picking.is_some() {
+            if picking.is_some() {
+                ui.add_space(4.0);
                 return self.suggestions(ui, live);
             }
-            tabs(ui, &mut self.select.view, &[(View::Build, "Build"), (View::Picks, "Picks"), (View::Teams, "Teams"), (View::Tips, "Tips")]);
+            let before = self.select.view;
+            tabs_even(ui, &mut self.select.view, &[(View::Build, "Build"), (View::Picks, "Picks"), (View::Teams, "Teams"), (View::Tips, "Tips")]);
+            if self.select.view != before {
+                self.select.search.clear();
+            } else if looking {
+                return self.browse(ui, live, chosen.as_ref());
+            }
             match self.select.view {
-                View::Build if champ == 0 => {
-                    ui.label(quiet("Pick from the list to see runes and items, or wait: your pick in League shows up here by itself."));
-                    let mut search = std::mem::take(&mut self.select.search);
-                    if let Some(id) = self.champion_grid(ui, &mut search, 44.0, None) {
-                        self.select.mine = id;
-                    }
-                    self.select.search = search;
-                }
+                View::Build if champ == 0 || !self.select.detail => self.browse(ui, live, chosen.as_ref()),
                 View::Build => self.side_build(ui, champ, &styles, chosen.as_ref()),
                 View::Picks => self.suggestions(ui, live),
                 View::Teams => {
@@ -677,6 +779,140 @@ impl App {
         }
     }
 
+    /// Take a champion from the list: in a draft it's shown to your team as your pick, else its build opens for a look.
+    fn choose(&mut self, id: u32, live: bool) {
+        self.select.search.clear();
+        self.select.view = View::Build;
+        if live && id != self.select.mine {
+            self.hover(id, false);
+        } else {
+            self.select.mine = id;
+            self.select.detail = live;
+        }
+    }
+
+    /// The champion you have, the ones you played lately, then all of them. While searching, only what's found.
+    fn browse(&mut self, ui: &mut Ui, live: bool, b: Option<&Build>) {
+        let champ = self.select.mine;
+        let looking = !squash(&self.select.search).is_empty();
+        let mut hit = None;
+        // Coming back from a search or another champion starts at the top.
+        scroll(ui, ("browse", looking, champ), |ui| {
+            ui.add_space(4.0);
+            if !looking && champ > 0 {
+                self.preview(ui, champ, b);
+                ui.add_space(8.0);
+            }
+            if !looking {
+                let mut recent = self.recent();
+                recent.retain(|id| self.free(*id, live));
+                if !recent.is_empty() {
+                    let head = panel_head(ui, ic::CLOCK, "Recently played");
+                    let n = (((ui.available_width() + 6.0) / (TILE + 6.0)) as usize).max(1);
+                    let id = Id::unique("recent page");
+                    let mut page = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+                    let pages = recent.len().div_ceil(n);
+                    if pages > 1 {
+                        let r = ui.interact(Rect::from_center_size(head.right_center() - vec2(13.0, 0.0), Vec2::splat(26.0)), id, Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Show more");
+                        ui.painter().circle_filled(r.rect.center(), 12.0, if r.hovered() { mix(pal::bg(), pal::accent(), 0.35) } else { pal::raised() });
+                        ui.painter().text(r.rect.center(), Align2::CENTER_CENTER, ic::RIGHT, icons(14.0), pal::ink());
+                        focus_ring(r.clone());
+                        if r.clicked() {
+                            page += 1;
+                            ui.data_mut(|d| d.insert_temp(id, page));
+                        }
+                    }
+                    let from = page % pages.max(1) * n;
+                    hit = self.look.roster(ui, &recent[from..recent.len().min(from + n)], TILE, champ);
+                    ui.add_space(6.0);
+                }
+            }
+            let found = self.listed(live);
+            let role = self.select.role.clone();
+            let kind = if self.select.by_role { format!("{} champions", role_name(&role)) } else { "All champions".into() };
+            if looking || self.select.by_role {
+                let head = panel_head(ui, ic::USERS, if looking { "Found" } else { &kind });
+                ui.painter().text(head.right_center(), Align2::RIGHT_CENTER, found.len().to_string(), body(SMALL), pal::muted());
+            }
+            if found.is_empty() {
+                let named = self.look.find(&self.select.search);
+                ui.label(quiet(match (looking, self.select.by_role) {
+                    _ if !named.is_empty() && !named.iter().any(|id| self.free(*id, live)) => "You can't pick that one: it's banned, or you don't own it.".into(),
+                    (true, true) => format!("No {} champion by that name. The filter next to the search shows the rest.", role_name(&role)),
+                    (true, false) => "No champion by that name.".into(),
+                    _ => "Loading".into(),
+                }));
+            }
+            hit = self.look.roster(ui, &found, TILE, champ).or(hit);
+            ui.add_space(PAD);
+        });
+        if let Some(id) = hit {
+            self.choose(id, live);
+        }
+    }
+
+    /// Whether a champion can still be picked. Outside a draft, all of them can.
+    fn free(&self, id: u32, live: bool) -> bool {
+        !live || (!self.select.bans.contains(&id) && (self.now.can_pick.is_empty() || self.now.can_pick.contains(&id)))
+    }
+
+    /// The role champions are being looked for: that of the slot being filled, else yours.
+    fn wanted(&self, live: bool) -> &str {
+        match self.select.picking.filter(|_| !live) {
+            Some(Slot::Ally(i) | Slot::Enemy(i)) => ROLES[i].0,
+            None => &self.select.role,
+        }
+    }
+
+    /// The champions the list shows, in its order: Enter takes the first of these.
+    fn listed(&self, live: bool) -> Vec<u32> {
+        let mut found = self.look.find(&self.select.search);
+        found.retain(|id| self.free(*id, live));
+        if self.select.by_role {
+            let (t, role) = (self.look.net.table("champions"), self.wanted(live));
+            found.retain(|id| t.ok().is_some_and(|t| { let p = &t[id.to_string()]["position"]; p["main"] == role || p["secondary"] == role }));
+        }
+        found
+    }
+
+    /// Champions from your latest matches, newest first.
+    fn recent(&self) -> Vec<u32> {
+        let me = self.me();
+        let Some(id) = me.ok().and_then(|m| m["fcId"].as_u64()) else { return vec![] };
+        let region = &self.cfg.region;
+        let got = self.look.net.url(crate::net::Net::region_url(region, &format!("matchHistory/{region}/{id}")));
+        let mut out = vec![];
+        for c in got.ok().and_then(|h| h["data"].as_array()).into_iter().flatten().map(|m| u(&m["championId"])) {
+            if c > 0 && !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Your champion's artwork with the way into its build.
+    fn preview(&mut self, ui: &mut Ui, champ: u32, b: Option<&Build>) {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 156.0), Sense::hover());
+        self.look.banner(ui, champ, r, 400.0);
+        let at = r.min + vec2(PAD, 40.0);
+        let n = fit(ui, at, Align2::LEFT_TOP, r.width() * 0.62, &self.look.champ_name(champ), title(22.0), pal::ink());
+        let t = self.look.net.table("champions");
+        let name = t.ok().and_then(|t| t[champ.to_string()]["title"].as_str()).unwrap_or("").to_string();
+        let name = name.chars().next().map(|c| c.to_uppercase().chain(name.chars().skip(1)).collect::<String>()).unwrap_or_default();
+        fit(ui, pos2(at.x, n.bottom() + 1.0), Align2::LEFT_TOP, r.width() * 0.55, &name, body(BODY), pal::ink());
+        for (i, s) in b.map(|b| b.spells.clone()).unwrap_or_default().iter().enumerate() {
+            let at = Rect::from_min_size(pos2(at.x + i as f32 * 34.0, r.bottom() - 14.0 - 28.0), Vec2::splat(28.0));
+            self.look.spell_pic(&mut ui.new_child(UiBuilder::new().max_rect(at).id_salt(("spell", i))), *s, 28.0);
+        }
+        let at = Rect::from_min_max(pos2(r.left(), r.bottom() - 12.0 - TALL), pos2(r.right() - 12.0, r.bottom() - 12.0));
+        ui.scope_builder(UiBuilder::new().max_rect(at).layout(Layout::right_to_left(Align::Center)), |ui| {
+            if outlined(ui, ic::ARROW, "View Build").clicked() {
+                self.select.detail = true;
+            }
+        });
+    }
+
     /// The lanes to look for and the ones to respect, five each.
     fn easy_and_hard(&self, ui: &mut Ui, champ: u32) {
         let mut all = vec![];
@@ -699,9 +935,17 @@ impl App {
     }
 
     fn side_build(&mut self, ui: &mut Ui, champ: u32, styles: &[Build], b: Option<&Build>) {
+        // Whose build this is, and the way back to the list.
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+        self.look.banner(ui, champ, r, 400.0);
+        let at = Rect::from_center_size(pos2(r.left() + 22.0, r.center().y), Vec2::splat(28.0));
+        if icon_button(&mut ui.new_child(UiBuilder::new().max_rect(at).id_salt("back")), ic::LEFT, "Back to the champions").clicked() {
+            self.select.detail = false;
+        }
+        fit(ui, pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, r.width() * 0.6, &self.look.champ_name(champ), title(19.0), pal::ink());
         let Some(b) = b else {
-            let got = self.look.net.part("playStyles", &[], champ.to_string());
-            return self.look.show(ui, &got, |ui, _| drop(ui.label(quiet("FaceCheck has no playstyles for this champion here. You can make your own under Playstyles in the main window."))));
+            let got = self.source(champ);
+            return self.look.show(ui, &got, |ui, _| drop(ui.label(quiet("There are no playstyles for this champion here. You can make your own under Playstyles in the main window."))));
         };
         scroll(ui, "build", |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -760,6 +1004,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aram_is_locked_once_the_bench_closes() {
+        let mut s = json!({"localPlayerCellId": 3, "timer": "BAN_PICK", "benchEnabled": true, "theirTeam": [],
+            "myTeam": [{"cellId": 2, "championId": 64, "assignedPosition": ""}, {"cellId": 3, "championId": 55, "assignedPosition": ""}],
+            "actions": [[{"id": 1, "actorCellId": 3, "type": "pick", "completed": true, "championId": 55}]]});
+        let mut d = State { role: "MIDDLE".into(), ..Default::default() };
+        d.read(&s, true);
+        assert_eq!((d.role.as_str(), d.mine, d.allies, d.locked), ("JUNGLE", 55, [64, 55, 0, 0, 0], false));
+        s["timer"] = json!("FINALIZATION");
+        d.read(&s, true);
+        assert!(d.locked);
+    }
+
+    #[test]
     fn draft_is_read_from_the_client() {
         let s = json!({"localPlayerCellId": 2, "gameId": 1, "timer": "BAN_PICK",
             "myTeam": [{"cellId": 1, "championId": 64, "assignedPosition": "jungle"}, {"cellId": 2, "championId": 0, "championPickIntent": 55, "assignedPosition": "utility"}],
@@ -767,22 +1024,22 @@ mod tests {
             "actions": [[{"id": 1, "actorCellId": 1, "type": "ban", "completed": true, "championId": 7}],
                         [{"id": 9, "actorCellId": 2, "type": "pick", "completed": false, "isInProgress": true, "championId": 0}]]});
         let mut d = State::default();
-        d.read(&s);
+        d.read(&s, false);
         assert_eq!((d.role.as_str(), d.mine, d.allies[1], d.enemies[0], d.locked), ("SUPPORT", 55, 64, 238, false));
         assert_eq!((d.bans.clone(), d.action), (vec![7], Some((9, false, 0))));
         let mut done = s;
         done["actions"][1][0]["completed"] = json!(true);
         done["actions"][1][0]["championId"] = json!(55);
-        d.read(&done);
+        d.read(&done, false);
         assert!(d.locked && d.action.is_none());
         // Traded after locking in: the team list knows, the finished action doesn't.
         done["myTeam"][1]["championId"] = json!(99);
-        d.read(&done);
+        d.read(&done, false);
         assert!(d.locked && d.mine == 99);
         // My ban: the hovered champion is banned, never the one I mean to play.
         done["myTeam"][1]["championId"] = json!(0);
         done["actions"] = json!([[{"id": 3, "actorCellId": 2, "type": "ban", "completed": false, "isInProgress": true, "championId": 238}]]);
-        d.read(&done);
+        d.read(&done, false);
         assert_eq!((d.action, d.mine, d.locked), (Some((3, true, 238)), 55, false));
     }
 }

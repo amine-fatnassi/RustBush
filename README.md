@@ -2,9 +2,9 @@
 
 # RustBush
 
-A light League of Legends companion for Windows, in native Rust. It uses FaceCheck's data servers, without Overwolf or a browser.
+A light League of Legends companion for Windows, in native Rust. It uses FaceCheck's data servers, and OP.GG's statistics for ARAM builds, without Overwolf or a browser.
 
-**[Download the latest version](https://github.com/amine-fatnassi/RustBush/releases/latest)**: one exe, nothing to install.
+**[Download the latest version](https://github.com/amine-fatnassi/RustBush/releases/latest)**: run `RustBush-Setup`, no administrator needed.
 
 ![Home](design/screens/home.png)
 
@@ -16,10 +16,10 @@ More pictures are in [`design/screens`](design/screens).
 
 ## Use it
 
-Start `RustBush.exe`. It opens its window and stays in the tray; closing the window frees its memory. Set League to
+Start RustBush from the Start menu. It opens its window and stays in the tray; closing the window frees its memory. Set League to
 **Borderless** or **Windowed**, or nothing can show over the game.
 
-The exe isn't signed, so Windows may warn you the first time you open it.
+The installer isn't signed, so Windows may warn you when you open it. Uninstall it from Windows' settings like any other app.
 
 - **Champ select**: a narrow window opens next to League with your build, picks and bans, both teams and matchup tips. The **Champ select window** button in the top bar opens it any time.
 - **Pushing**: Push all, or runes, items and spells one by one. It can also push when you lock in. It never asks anything.
@@ -51,6 +51,7 @@ It never uploads anything about you by itself. Settings has a button to send you
 | `src/league.rs`, `src/net.rs` | League client and pushing; FaceCheck's servers and caching |
 
 `cargo build --release` puts the program in `target/release`. `cargo test --release` runs the tests.
+`installer/rustbush.iss` makes the setup wizard with Inno Setup 7, into `target/installer`.
 
 `--ui --screen <name> --shot file.png --after 8` saves a picture of a screen; `--side` opens the champ select window. To test without League,
 run `tools/mock-league.js` and set `RUSTBUSH_LEAGUE_DIR` and `RUSTBUSH_DATA` (required, so tests can't touch your settings).
@@ -60,7 +61,7 @@ Fonts: Geist (OFL) and Lucide icons (ISC); licences are in `assets/fonts`.
 
 ## Legal
 
-RustBush is an unofficial fan project. It isn't affiliated with FaceCheck or Overwolf.
+RustBush is an unofficial fan project. It isn't affiliated with FaceCheck, OP.GG or Overwolf.
 
 RustBush isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or
 managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
